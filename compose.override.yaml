@@ -1,11 +1,8 @@
 services:
   gigabot:
     build: .
-    command: ["gigatelegrammchat-pacanov-in-black", "--host", "0.0.0.0"]
     environment:
       SITE_ADMIN_PASSWORD: ${SITE_ADMIN_PASSWORD:-}
-    ports:
-      - "127.0.0.1:${SITE_PORT:-8765}:8765"
     volumes:
       - site-settings:/home/bot
 

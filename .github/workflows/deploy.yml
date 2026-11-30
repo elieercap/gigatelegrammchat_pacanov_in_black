@@ -49,13 +49,17 @@ jobs:
       - name: Запуск ядра и проверка healthcheck
         env:
           GIGABOT_IMAGE: gigabot:ci
+          SITE_PORT: "0"
         run: |
           GIGABOT_ENV_FILE=$(mktemp)
           export GIGABOT_ENV_FILE
           printf 'SITE_ADMIN_PASSWORD=ci-health-check\n' > "$GIGABOT_ENV_FILE"
           compose() { docker compose -p gigabot-ci -f compose.yaml "$@"; }
           trap 'compose down >/dev/null 2>&1 || true; rm -- "$GIGABOT_ENV_FILE"' EXIT
-          if ! compose up -d --no-build --pull never --wait --wait-timeout 60 gigabot; then
+          compose up -d --no-build --pull never gigabot
+          endpoint=$(compose port gigabot 8765)
+          if ! curl --noproxy '*' -fsS --retry 20 --retry-connrefused --retry-all-errors \
+            --retry-delay 1 --max-time 3 "http://$endpoint/healthz"; then
             compose logs --no-color --tail=40 gigabot || true
             exit 1
           fi
@@ -253,7 +257,7 @@ jobs:
           chmod 600 "$stage/.env"
 
           image=$(cat "$stage/image.txt")
-          printf 'GIGABOT_IMAGE=%s\n' "$image" > "$stage/.env.image"
+          printf 'GIGABOT_IMAGE=%s\nSITE_PORT=0\n' "$image" > "$stage/.env.image"
           mkdir "$stage/docker"
           printf '{"auths":{"ghcr.io":{}}}\n' > "$stage/docker/config.json"
           docker --config "$stage/docker" login ghcr.io \
@@ -261,10 +265,34 @@ jobs:
           docker --config "$stage/docker" pull "$image"
           rm -r -- "$stage/docker" "$stage/registry_token"
 
-          unset GIGABOT_IMAGE GIGABOT_ENV_FILE
+          unset GIGABOT_IMAGE GIGABOT_ENV_FILE SITE_PORT
           compose() {
             GIGABOT_ENV_FILE="$PWD/$stage/.env" docker compose --project-directory "$PWD" --env-file "$stage/.env" \
               --env-file "$stage/.env.image" -f "$stage/compose.yaml" "$@"
+          }
+          wait_for_core() {
+            local endpoint port deadline
+            endpoint=$(compose port gigabot 8765) || return 1
+            if [[ ! "$endpoint" =~ ^127[.]0[.]0[.]1:([0-9]+)$ ]]; then
+              echo 'Не найден локальный порт ядра.' >&2
+              return 1
+            fi
+            port=${BASH_REMATCH[1]}
+            deadline=$((SECONDS + 60))
+            while (( SECONDS < deadline )); do
+              if timeout 4 bash -ec '
+                exec 3<>"/dev/tcp/127.0.0.1/$1"
+                printf "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" >&3
+                read -r protocol status _ <&3
+                [[ "$protocol" == HTTP/* && "$status" == 200 ]]
+              ' _ "$port" 2>/dev/null; then
+                echo 'Ядро ответило HTTP 200 на /healthz.'
+                return 0
+              fi
+              sleep 1
+            done
+            echo 'Ядро не ответило HTTP 200 на /healthz за 60 секунд.' >&2
+            return 1
           }
           diagnose() {
             local container_id
@@ -273,11 +301,13 @@ jobs:
               echo 'Контейнер для диагностики не найден.' >&2
               return 0
             fi
-            docker inspect --format 'state={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}{{with .State.Health}}{{printf "\nhealth=%s" .Status}}{{range .Log}}{{printf "\nprobe exit=%d: %s" .ExitCode .Output}}{{end}}{{end}}' \
+            docker inspect --format 'state={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} restarts={{.RestartCount}}' \
               "$container_id" >&2 || true
+            docker version --format 'Docker {{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}' >&2 || true
+            timeout 5 docker top "$container_id" -eo pid,ppid,stat,etime,time,comm >&2 || true
             # В журнал Actions попадают только известные события и типы ошибок.
             compose logs --no-color --tail=80 gigabot 2>&1 | grep -oE \
-              'Waiting for application startup|Application startup (complete|failed)|Run polling for bot|ModuleNotFoundError|ImportError|PermissionError|OSError|RuntimeError|TelegramUnauthorizedError|TelegramConflictError' >&2 || true
+              'Uvicorn running|Waiting for application startup|Application startup (complete|failed)|Run polling for bot|[Aa]ddress already in use|[Ee]xec format error|[Oo]peration not permitted|ModuleNotFoundError|ImportError|PermissionError|OSError|RuntimeError|TelegramUnauthorizedError|TelegramConflictError' >&2 || true
           }
           restore_previous() {
             if [ -s compose.yaml ] && [ -s .env.image ] && [ -s .env ]; then
@@ -288,7 +318,7 @@ jobs:
               compose stop gigabot
             fi
           }
-          if ! compose up -d --no-build --pull never --force-recreate --wait --wait-timeout 60 gigabot; then
+          if ! compose up -d --no-build --pull never --force-recreate gigabot || ! wait_for_core; then
             echo 'Не удалось дождаться готовности контейнера.' >&2
             diagnose
             restore_previous

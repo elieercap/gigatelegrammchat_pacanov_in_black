@@ -2,28 +2,9 @@ services:
   gigabot:
     image: ${GIGABOT_IMAGE:-gigabot:local}
     env_file: ${GIGABOT_ENV_FILE:-.env}
+    command: ["gigatelegrammchat-pacanov-in-black", "--host", "0.0.0.0"]
+    ports:
+      - "127.0.0.1:${SITE_PORT:-8765}:8765"
     init: true
     restart: unless-stopped
     stop_grace_period: 20s
-    healthcheck:
-      test:
-        - CMD
-        - python
-        - -c
-        - |
-          from http.client import HTTPConnection
-
-          connection = HTTPConnection("127.0.0.1", 8765, timeout=3)
-          try:
-              connection.request("GET", "/healthz")
-              status = connection.getresponse().status
-          except OSError as error:
-              raise SystemExit(type(error).__name__) from None
-          finally:
-              connection.close()
-          if status != 200:
-              raise SystemExit(f"/healthz: HTTP {status}")
-      start_period: 30s
-      interval: 5s
-      timeout: 5s
-      retries: 3
