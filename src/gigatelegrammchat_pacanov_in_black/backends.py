@@ -1,8 +1,10 @@
 """Настройки и запросы к OpenAI-совместимым API бота."""
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+import httpx
 from openai import AsyncOpenAI
 
 GIGACHAT_BASE_URL = "https://contest.ctai.dev/v1"
@@ -10,17 +12,19 @@ GIGACHAT_ASR_MODEL = "GigaChat/GigaASR"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
 
-def require_env(name: str) -> str:
-    value = os.getenv(name, "").strip()
+def require_env(name: str, env: Mapping[str, str] | None = None) -> str:
+    source = os.environ if env is None else env
+    value = source.get(name, "").strip()
     if not value:
         raise ValueError(f"Задайте {name} в .env или в окружении")
     return value
 
 
-def gigachat_model() -> str:
+def gigachat_model(env: Mapping[str, str] | None = None) -> str:
+    source = os.environ if env is None else env
     return (
-        os.getenv("GIGACHAT_MODEL")
-        or os.getenv("MODEL")
+        source.get("GIGACHAT_MODEL")
+        or source.get("MODEL")
         or "ai-sage/GigaChat3-10B-A1.8B"
     )
 
@@ -34,33 +38,38 @@ class BackendConfig:
     transcription_model: str
 
     @classmethod
-    def from_env(cls) -> "BackendConfig":
-        provider = (os.getenv("LLM_PROVIDER", "").strip() or "openrouter").lower()
+    def from_env(cls, env: Mapping[str, str] | None = None) -> BackendConfig:
+        source = os.environ if env is None else env
+        provider = (source.get("LLM_PROVIDER", "").strip() or "openrouter").lower()
         if provider == "openrouter":
             return cls(
                 provider=provider,
                 base_url=OPENROUTER_BASE_URL,
-                api_key=require_env("OPENROUTER_API_KEY"),
-                chat_model=os.getenv("OPENROUTER_MODEL") or "google/gemini-2.5-flash-lite",
+                api_key=require_env("OPENROUTER_API_KEY", source),
+                chat_model=source.get("OPENROUTER_MODEL") or "google/gemini-2.5-flash-lite",
                 transcription_model=(
-                    os.getenv("OPENROUTER_TRANSCRIPTION_MODEL") or "openai/gpt-transcribe"
+                    source.get("OPENROUTER_TRANSCRIPTION_MODEL") or "openai/gpt-transcribe"
                 ),
             )
         if provider == "gigachat":
             return cls(
                 provider=provider,
                 base_url=GIGACHAT_BASE_URL,
-                api_key=require_env("TEAM_KEY"),
-                chat_model=gigachat_model(),
+                api_key=require_env("TEAM_KEY", source),
+                chat_model=gigachat_model(source),
                 transcription_model=GIGACHAT_ASR_MODEL,
             )
         raise ValueError("LLM_PROVIDER должен быть openrouter или gigachat")
 
 
 class LLMBackend:
-    def __init__(self, config: BackendConfig):
+    def __init__(self, config: BackendConfig, http_client: httpx.AsyncClient | None = None):
         self.config = config
-        self.client = AsyncOpenAI(base_url=config.base_url, api_key=config.api_key)
+        self.client = AsyncOpenAI(
+            base_url=config.base_url,
+            api_key=config.api_key,
+            http_client=http_client,
+        )
 
     async def complete(self, system: str, text: str) -> str:
         response = await self.client.chat.completions.create(

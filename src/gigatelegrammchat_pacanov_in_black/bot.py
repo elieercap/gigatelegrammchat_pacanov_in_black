@@ -1,33 +1,24 @@
-"""Обработчики Telegram и запуск бота."""
+"""Обработчики и запуск дочернего процесса Telegram."""
 
 import asyncio
 import logging
-from datetime import datetime
-from zoneinfo import ZoneInfo
+import os
+from contextlib import aclosing, suppress
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
 from aiogram.types import Message
 from aiogram.utils.token import TokenValidationError
-from dotenv import load_dotenv
 
-from .backends import BackendConfig, LLMBackend, require_env
-
-TZ = ZoneInfo("Asia/Yakutsk")
-WEEKDAYS = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+from .core_client import CoreClient
 
 dp = Dispatcher()
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("harness.telegram")
 
 
-async def reply(m: Message, text: str, backend: LLMBackend) -> None:
-    now = datetime.now(TZ)
-    system = (
-        "Ты персональный ассистент в Telegram. Отвечай кратко и по-русски. "
-        f"Сейчас {WEEKDAYS[now.weekday()]}, {now:%d.%m.%Y %H:%M} (часовой пояс Якутска)."
-    )
+async def reply(m: Message, text: str, assistant: CoreClient) -> None:
     try:
-        await m.answer(await backend.complete(system, text))
+        await m.answer(await assistant.answer(text))
     except Exception:
         logger.exception("Ошибка при подготовке или отправке ответа")
         await m.answer("Не удалось отправить ответ. Попробуй ещё раз.")
@@ -44,13 +35,13 @@ async def cmd_help(m: Message) -> None:
 
 
 @dp.message(F.voice)
-async def on_voice(m: Message, backend: LLMBackend) -> None:
+async def on_voice(m: Message, assistant: CoreClient) -> None:
     try:
         data = await m.bot.download(m.voice)
         if data is None:
             raise ValueError("Telegram не вернул файл голосового сообщения")
         with data:
-            transcript = await backend.transcribe(data.read())
+            transcript = await assistant.transcribe(data.read())
     except Exception:
         logger.exception("Ошибка при скачивании или распознавании голосового сообщения")
         await m.answer("Не удалось распознать голосовое сообщение. Попробуй ещё раз.")
@@ -59,25 +50,52 @@ async def on_voice(m: Message, backend: LLMBackend) -> None:
         await m.answer("В голосовом сообщении не удалось разобрать речь.")
         return
     await m.answer(f"🎤 Распознал: {transcript}")
-    await reply(m, transcript, backend)
+    await reply(m, transcript, assistant)
 
 
 @dp.message(F.text)
-async def on_text(m: Message, backend: LLMBackend) -> None:
-    await reply(m, m.text, backend)
+async def on_text(m: Message, assistant: CoreClient) -> None:
+    await reply(m, m.text, assistant)
+
+
+def worker_setting(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise ValueError(f"Ядро не передало {name}. Запустите приложение через основную команду.")
+    return value
+
+
+async def watch_parent(parent_pid: int) -> None:
+    while True:
+        await asyncio.sleep(1)
+        if os.getppid() != parent_pid:
+            logger.info("Процесс ядра завершился, останавливаем Telegram-бота")
+            await dp.stop_polling()
+            return
 
 
 async def run_bot() -> None:
-    load_dotenv(".env")
     try:
-        config = BackendConfig.from_env()
-        bot = Bot(require_env("BOT_TOKEN"))
+        core_url = worker_setting("BOT_CORE_URL")
+        core_token = worker_setting("BOT_CORE_TOKEN")
+        parent_pid = int(worker_setting("BOT_CORE_PARENT_PID"))
+        bot = Bot(worker_setting("BOT_TOKEN"))
     except (ValueError, TokenValidationError) as error:
         raise SystemExit(str(error)) from None
-    backend = LLMBackend(config)
-    logger.info("Бэкенд %s, модель %s", config.provider, config.chat_model)
-    async with backend.client:
-        await dp.start_polling(bot, backend=backend)
+    if os.name == "posix" and os.getppid() != parent_pid:
+        return
+    async with aclosing(CoreClient(core_url, core_token)) as assistant:
+        watcher = asyncio.create_task(watch_parent(parent_pid)) if os.name == "posix" else None
+        try:
+            await dp.start_polling(bot, assistant=assistant, tasks_shutdown_timeout=3)
+        except Exception:
+            logger.exception("Процесс Telegram-бота завершился с ошибкой")
+            raise
+        finally:
+            if watcher is not None:
+                watcher.cancel()
+                with suppress(asyncio.CancelledError):
+                    await watcher
 
 
 def main() -> None:

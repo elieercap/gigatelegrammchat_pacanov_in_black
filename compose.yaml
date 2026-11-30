@@ -4,3 +4,9 @@ services:
     env_file: ${GIGABOT_ENV_FILE:-.env}
     init: true
     restart: unless-stopped
+    stop_grace_period: 20s
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8765/healthz', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 3

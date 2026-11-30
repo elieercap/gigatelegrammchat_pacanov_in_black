@@ -12,14 +12,17 @@ authors = [
 requires-python = ">=3.14"
 dependencies = [
     "aiogram>=3.34.0",
+    "fastapi>=0.165.0",
     "httpx>=0.29.0",
     "openai>=3.60.0",
     "python-dotenv>=1.2.4",
     "tzdata>=2026.6",
+    "uvicorn>=0.55.0",
 ]
 
 [project.scripts]
 gigatelegrammchat-pacanov-in-black = "gigatelegrammchat_pacanov_in_black:main"
+site = "gigatelegrammchat_pacanov_in_black:main"
 
 [build-system]
 requires = ["uv_build>=0.13.5,<0.14.0"]

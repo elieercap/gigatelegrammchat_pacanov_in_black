@@ -1,4 +1,4 @@
 def main() -> None:
-    from .bot import main as start_bot
+    from .core import main as start_core
 
-    start_bot()
+    start_core()
