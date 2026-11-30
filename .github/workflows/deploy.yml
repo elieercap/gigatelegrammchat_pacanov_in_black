@@ -46,6 +46,20 @@ jobs:
           docker run --rm --network none gigabot:ci \
             python -c 'import gigatelegrammchat_pacanov_in_black.bot'
 
+      - name: Запуск ядра и проверка healthcheck
+        env:
+          GIGABOT_IMAGE: gigabot:ci
+        run: |
+          GIGABOT_ENV_FILE=$(mktemp)
+          export GIGABOT_ENV_FILE
+          printf 'SITE_ADMIN_PASSWORD=ci-health-check\n' > "$GIGABOT_ENV_FILE"
+          compose() { docker compose -p gigabot-ci -f compose.yaml "$@"; }
+          trap 'compose down >/dev/null 2>&1 || true; rm -- "$GIGABOT_ENV_FILE"' EXIT
+          if ! compose up -d --no-build --pull never --wait --wait-timeout 60 gigabot; then
+            compose logs --no-color --tail=40 gigabot || true
+            exit 1
+          fi
+
       - name: Тесты (если есть папка tests)
         run: |
           if [ -d tests ]; then
@@ -252,17 +266,31 @@ jobs:
             GIGABOT_ENV_FILE="$PWD/$stage/.env" docker compose --project-directory "$PWD" --env-file "$stage/.env" \
               --env-file "$stage/.env.image" -f "$stage/compose.yaml" "$@"
           }
+          diagnose() {
+            local container_id
+            container_id=$(compose ps -a -q gigabot) || return 0
+            if [ -z "$container_id" ]; then
+              echo 'Контейнер для диагностики не найден.' >&2
+              return 0
+            fi
+            docker inspect --format 'state={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}{{with .State.Health}}{{printf "\nhealth=%s" .Status}}{{range .Log}}{{printf "\nprobe exit=%d: %s" .ExitCode .Output}}{{end}}{{end}}' \
+              "$container_id" >&2 || true
+            # В журнал Actions попадают только известные события и типы ошибок.
+            compose logs --no-color --tail=80 gigabot 2>&1 | grep -oE \
+              'Waiting for application startup|Application startup (complete|failed)|Run polling for bot|ModuleNotFoundError|ImportError|PermissionError|OSError|RuntimeError|TelegramUnauthorizedError|TelegramConflictError' >&2 || true
+          }
           restore_previous() {
             if [ -s compose.yaml ] && [ -s .env.image ] && [ -s .env ]; then
               echo 'Возвращаю предыдущий образ.' >&2
               docker compose --env-file .env --env-file .env.image -f compose.yaml \
-                up -d --no-build --pull never --wait --wait-timeout 30 gigabot
+                up -d --no-build --pull never --wait --wait-timeout 60 gigabot
             else
               compose stop gigabot
             fi
           }
-          if ! compose up -d --no-build --pull never --force-recreate --wait --wait-timeout 30 gigabot; then
-            echo 'Контейнер не запустился. Проверьте логи на сервере.' >&2
+          if ! compose up -d --no-build --pull never --force-recreate --wait --wait-timeout 60 gigabot; then
+            echo 'Не удалось дождаться готовности контейнера.' >&2
+            diagnose
             restore_previous
             exit 1
           fi
@@ -279,6 +307,7 @@ jobs:
             sleep 1
           done
           echo 'Бот не начал опрос Telegram. Проверьте логи на сервере.' >&2
+          diagnose
           restore_previous
           exit 1
           REMOTE
