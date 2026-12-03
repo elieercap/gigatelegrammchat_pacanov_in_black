@@ -22,7 +22,7 @@ class TelegramRoleTests(IsolatedAsyncioTestCase):
         self.runtime.repository.initialize()
         self.assistant = SimpleNamespace(
             answer=AsyncMock(return_value="Обычный ответ."),
-            propose=AsyncMock(return_value=("Обычный ответ.", None)),
+            respond=AsyncMock(return_value=("Обычный ответ.", None)),
             transcribe=AsyncMock(return_value="Распознанный текст."),
             execute=AsyncMock(),
         )

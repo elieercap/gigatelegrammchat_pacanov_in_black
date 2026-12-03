@@ -13,6 +13,7 @@ from openai import APIError, APITimeoutError
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 from .conversation import ConversationService, TelegramAccessDenied
+from .todo_service import MAX_TODO_ID, MAX_TODO_PAGE, MAX_TODO_TITLE, TodoInputError, TodoOperation
 
 logger = logging.getLogger(__name__)
 ASSISTANT_PATH = "/api/assistant"
@@ -69,9 +70,25 @@ class AdminStatusRequest(UserRequest):
     action: Literal["admin_status"]
 
 
+class TodoRequest(UserRequest):
+    action: Literal["todo"]
+    operation: TodoOperation
+    page: int = Field(default=1, ge=1, le=MAX_TODO_PAGE, strict=True)
+    title: str | None = Field(default=None, min_length=1, max_length=MAX_TODO_TITLE)
+    item_id: int | None = Field(default=None, gt=0, le=MAX_TODO_ID, strict=True)
+
+    @model_validator(mode="after")
+    def validate_operation(self) -> "TodoRequest":
+        if (self.operation == "add") != (self.title is not None):
+            raise ValueError("Укажите название только при добавлении задачи.")
+        if (self.operation in ("complete", "reopen", "delete")) != (self.item_id is not None):
+            raise ValueError("Укажите номер задачи для этого действия.")
+        return self
+
+
 AssistantRequest = TypeAdapter(Annotated[
     AnswerRequest | TranscribeRequest | ConfirmationRequest | DeleteDataRequest
-    | GetSettingsRequest | SetSettingsRequest | AdminStatusRequest,
+    | GetSettingsRequest | SetSettingsRequest | AdminStatusRequest | TodoRequest,
     Field(discriminator="action"),
 ])
 
@@ -106,7 +123,7 @@ def create_assistant_router(
     expected_token = f"Bearer {token}".encode()
 
     @router.post(ASSISTANT_PATH)
-    async def assistant_action(request: Request) -> dict[str, str | bool]:
+    async def assistant_action(request: Request) -> dict[str, object]:
         authorization = request.headers.get("Authorization", "").encode()
         if not secrets.compare_digest(authorization, expected_token):
             raise HTTPException(401, "Требуется доступ к ядру.", headers={"WWW-Authenticate": "Bearer"})
@@ -130,10 +147,17 @@ def create_assistant_router(
                     return await service.user_settings(payload.user_id, payload.chat_id, show_transcript)
                 elif isinstance(payload, AdminStatusRequest):
                     result = await service.admin_status(payload.user_id, payload.chat_id)
+                elif isinstance(payload, TodoRequest):
+                    return await service.todo(
+                        payload.user_id, payload.chat_id, payload.operation,
+                        page=payload.page, title=payload.title or "", item_id=payload.item_id or 0,
+                    )
                 else:
                     result = await service.transcribe(decode_audio(payload.audio))
         except TelegramAccessDenied as exc:
             raise HTTPException(403, str(exc)) from None
+        except TodoInputError as exc:
+            raise HTTPException(422, str(exc)) from None
         except (APITimeoutError, TimeoutError):
             logger.warning("Ассистент не ответил вовремя.")
             raise HTTPException(504, "Ассистент не ответил вовремя.") from None

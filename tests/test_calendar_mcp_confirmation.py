@@ -29,7 +29,9 @@ class CalendarConfirmationTests(IsolatedAsyncioTestCase):
         )
         self.assistant = SimpleNamespace(
             answer=AsyncMock(return_value="Обычный ответ."),
-            propose=AsyncMock(return_value=(self.preview, self.proposal)),
+            respond=AsyncMock(side_effect=lambda text, *, todo, allow_calendar: (
+                (self.preview, self.proposal) if allow_calendar else ("Обычный ответ.", None)
+            )),
             execute=AsyncMock(return_value=self.executed),
         )
         self.runtime.conversation = ConversationService(
@@ -103,7 +105,8 @@ class CalendarConfirmationTests(IsolatedAsyncioTestCase):
             with self.subTest(identity=identity):
                 reply = await self.post_action("answer", text="Создай встречу.", **identity)
                 self.assertEqual(reply, {"result": "Обычный ответ."})
-        self.assistant.propose.assert_not_awaited()
+        self.assistant.respond.assert_awaited_once()
+        self.assertFalse(self.assistant.respond.await_args.kwargs["allow_calendar"])
 
         confirmation_id = await self.request_confirmation()
         for identity in unauthorized_identities:

@@ -7,12 +7,20 @@ import sqlite3
 from base64 import urlsafe_b64decode
 from collections.abc import Iterator
 from contextlib import closing, contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import mkstemp
 
 from cryptography.fernet import Fernet
 
 MAX_PENDING_CONFIRMATIONS = 100
+
+
+@dataclass(frozen=True)
+class TodoItem:
+    id: int
+    title: str
+    done: bool
 
 
 class SQLiteRepository:
@@ -82,6 +90,8 @@ class SQLiteRepository:
                     title BLOB NOT NULL,
                     done INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1))
                 );
+                CREATE INDEX IF NOT EXISTS todo_list_user_id_id
+                    ON todo_list(user_id, id DESC);
                 CREATE TABLE IF NOT EXISTS user_preferences (
                     user_id TEXT NOT NULL PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
                     payload BLOB NOT NULL
@@ -91,6 +101,15 @@ class SQLiteRepository:
                 "INSERT OR IGNORE INTO assistant_metadata (name, value) VALUES ('key_check', ?)",
                 (key_check,),
             )
+            connection.execute(
+                """INSERT OR IGNORE INTO assistant_metadata (name, value)
+                   SELECT 'todo_id', COALESCE(MAX(id), 0) FROM todo_list"""
+            )
+            connection.execute(
+                """UPDATE assistant_metadata
+                   SET value = MAX(CAST(value AS INTEGER), (SELECT COALESCE(MAX(id), 0) FROM todo_list))
+                   WHERE name = 'todo_id'"""
+            )
             (stored_check,) = connection.execute(
                 "SELECT value FROM assistant_metadata WHERE name = 'key_check'"
             ).fetchone()
@@ -98,6 +117,61 @@ class SQLiteRepository:
                 raise ValueError("Ключ шифрования не соответствует базе ассистента.")
         self._cipher = cipher
         self._scope_key = scope_key
+
+    def add_todo(self, user_id: int, title: str) -> TodoItem:
+        owner = self._user_scope(user_id)
+        payload = self._encrypt({"title": title})
+        with self._connection() as connection:
+            connection.execute("INSERT OR IGNORE INTO users (id) VALUES (?)", (owner,))
+            (item_id,) = connection.execute(
+                "UPDATE assistant_metadata SET value = CAST(value AS INTEGER) + 1 "
+                "WHERE name = 'todo_id' RETURNING value"
+            ).fetchone()
+            connection.execute(
+                "INSERT INTO todo_list (id, user_id, title) VALUES (?, ?, ?)",
+                (int(item_id), owner, payload),
+            )
+        return TodoItem(id=int(item_id), title=title, done=False)
+
+    def list_todos(self, user_id: int, limit: int, offset: int) -> tuple[list[TodoItem], int]:
+        if limit <= 0:
+            with self._connection() as connection:
+                total = connection.execute(
+                    "SELECT COUNT(*) FROM todo_list WHERE user_id = ?",
+                    (self._user_scope(user_id),),
+                ).fetchone()[0]
+            return [], total
+        with self._connection() as connection:
+            connection.execute("BEGIN")
+            owner = self._user_scope(user_id)
+            total = connection.execute(
+                "SELECT COUNT(*) FROM todo_list WHERE user_id = ?", (owner,)
+            ).fetchone()[0]
+            rows = connection.execute(
+                "SELECT id, title, done FROM todo_list WHERE user_id = ? "
+                "ORDER BY id DESC LIMIT ? OFFSET ?",
+                (owner, limit, max(offset, 0)),
+            ).fetchall()
+        return [
+            TodoItem(id=item_id, title=self._decrypt(title)["title"], done=bool(done))
+            for item_id, title, done in rows
+        ], total
+
+    def set_todo_done(self, user_id: int, item_id: int, done: bool) -> bool:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "UPDATE todo_list SET done = ? WHERE id = ? AND user_id = ?",
+                (int(done), item_id, self._user_scope(user_id)),
+            )
+            return cursor.rowcount > 0
+
+    def delete_todo(self, user_id: int, item_id: int) -> bool:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "DELETE FROM todo_list WHERE id = ? AND user_id = ?",
+                (item_id, self._user_scope(user_id)),
+            )
+            return cursor.rowcount > 0
 
     def _load_key(self) -> bytes:
         if self._configured_key:

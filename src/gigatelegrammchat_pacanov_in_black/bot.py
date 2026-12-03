@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 from contextlib import aclosing, suppress
+from typing import Literal
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatType
@@ -17,7 +18,7 @@ from aiogram.types import (
 from aiogram.utils.token import TokenValidationError
 import httpx
 
-from .core_client import CalendarDecision, CoreClient
+from .core_client import CalendarDecision, CoreClient, TodoOperation, TodoView
 
 dp = Dispatcher()
 logger = logging.getLogger("harness.telegram")
@@ -30,6 +31,12 @@ class CalendarConfirmation(CallbackData, prefix="cal"):
 
 class TranscriptSetting(CallbackData, prefix="setting"):
     show: bool
+
+
+class TodoAction(CallbackData, prefix="todo"):
+    operation: Literal["list", "complete", "reopen", "delete"]
+    item_id: int
+    page: int
 
 
 def confirmation_keyboard(confirmation_id: str) -> InlineKeyboardMarkup:
@@ -148,6 +155,111 @@ async def show_admin_status(m: Message, user_id: int, assistant: CoreClient) -> 
     await m.answer(result)
 
 
+def todo_keyboard(data: TodoView) -> InlineKeyboardMarkup | None:
+    page, pages = data["page"], data["pages"]
+    rows: list[list[InlineKeyboardButton]] = []
+    for item in data["items"]:
+        item_id, done = item["id"], item["done"]
+        operation = "reopen" if done else "complete"
+        label = "Вернуть" if done else "Готово"
+        rows.append([
+            InlineKeyboardButton(
+                text=f"{label} #{item_id}",
+                callback_data=TodoAction(operation=operation, item_id=item_id, page=page).pack(),
+            ),
+            InlineKeyboardButton(
+                text=f"Удалить #{item_id}",
+                callback_data=TodoAction(operation="delete", item_id=item_id, page=page).pack(),
+            ),
+        ])
+    if pages > 1:
+        controls = []
+        if page > 1:
+            controls.append(InlineKeyboardButton(
+                text="←", callback_data=TodoAction(operation="list", item_id=0, page=page - 1).pack()
+            ))
+        controls.append(InlineKeyboardButton(text=f"{page}/{pages}", callback_data=TodoAction(
+            operation="list", item_id=0, page=page
+        ).pack()))
+        if page < pages:
+            controls.append(InlineKeyboardButton(
+                text="→", callback_data=TodoAction(operation="list", item_id=0, page=page + 1).pack()
+            ))
+        rows.append(controls)
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+def todo_text(data: TodoView) -> str:
+    items = data["items"]
+    page, pages = data["page"], data["pages"]
+    lines = ["Список задач"]
+    if not items:
+        lines.append("Пока задач нет. Добавь задачу командой /todo add <название>.")
+    else:
+        lines.extend(
+            f"{'✅' if item['done'] else '▫️'} #{item['id']} {item['title']}" for item in items
+        )
+    if pages > 1:
+        lines.append(f"Страница {page} из {pages}")
+    if data["result"]:
+        lines.insert(0, data["result"])
+    return "\n".join(lines)
+
+
+async def show_todo(
+    m: Message, assistant: CoreClient, *, operation: TodoOperation = "list", title: str | None = None
+) -> None:
+    if m.chat.type != ChatType.PRIVATE or m.from_user is None:
+        await m.answer("Список задач доступен только в личном чате с ботом.")
+        return
+    try:
+        data = await assistant.todo(operation, m.from_user.id, m.chat.id, title=title)
+    except Exception:
+        logger.exception("Не удалось выполнить операцию со списком задач")
+        await m.answer("Не удалось обновить список задач. Попробуй ещё раз.")
+        return
+    await m.answer(todo_text(data), reply_markup=todo_keyboard(data))
+
+
+@dp.message(Command("todo"))
+async def cmd_todo(m: Message, command: CommandObject, assistant: CoreClient) -> None:
+    args = (command.args or "").strip()
+    if args.startswith("add") and (len(args) == 3 or args[3].isspace()):
+        title = args[3:].strip()
+        if not title:
+            await m.answer("Укажи название в команде /todo add <название>.")
+            return
+        if len(title) > 240:
+            await m.answer("Название задачи должно быть не длиннее 240 символов.")
+            return
+        await show_todo(m, assistant, operation="add", title=title)
+        return
+    if args and args != "list":
+        await m.answer("Используй /todo для списка или /todo add <название> для новой задачи.")
+        return
+    await show_todo(m, assistant)
+
+
+@dp.callback_query(TodoAction.filter())
+async def on_todo_action(query: CallbackQuery, callback_data: TodoAction, assistant: CoreClient) -> None:
+    message = query.message
+    if not isinstance(message, Message) or message.chat.type != ChatType.PRIVATE:
+        await query.answer("Список задач доступен в личном чате с ботом.", show_alert=True)
+        return
+    await query.answer()
+    try:
+        data = await assistant.todo(
+            callback_data.operation, query.from_user.id, message.chat.id,
+            page=callback_data.page, item_id=callback_data.item_id or None,
+        )
+    except Exception:
+        logger.exception("Не удалось выполнить действие со списком задач")
+        await message.answer("Не удалось обновить список задач. Попробуй ещё раз.")
+        return
+    with suppress(TelegramBadRequest):
+        await message.edit_text(todo_text(data), reply_markup=todo_keyboard(data))
+
+
 @dp.message(CommandStart())
 async def cmd_start(m: Message) -> None:
     await m.answer("Привет! Я твой ассистент. Напиши сообщение или отправь голосовое. Список команд покажет /help.")
@@ -158,6 +270,7 @@ async def cmd_help(m: Message) -> None:
     text = "Отправь текст или голосовое сообщение. Я отвечу текстом.\n\n"
     text += "/start — начать разговор.\n/help — помощь.\n/myid — показать твой Telegram ID."
     if m.chat.type == ChatType.PRIVATE:
+        text += "\n/todo — список задач.\n/todo add <название> — добавить задачу."
         text += "\n/settings — личные настройки.\n/delete_data — удалить сохранённые ботом данные."
     await m.answer(text)
 
@@ -286,6 +399,7 @@ async def run_bot() -> None:
                 await bot.set_my_commands(
                     [BotCommand(command="start", description="Начать"),
                      BotCommand(command="help", description="Помощь"),
+                     BotCommand(command="todo", description="Список задач"),
                      BotCommand(command="settings", description="Настройки"),
                      BotCommand(command="myid", description="Мой Telegram ID"),
                      BotCommand(command="delete_data", description="Удалить мои данные")],

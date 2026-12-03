@@ -1,11 +1,25 @@
 """Клиент прикладных операций в процессе ядра."""
 
 from base64 import b64encode
-from typing import Literal
+from typing import Literal, TypedDict, cast
 
 import httpx
 
 CalendarDecision = Literal["confirm", "cancel"]
+TodoOperation = Literal["list", "add", "complete", "reopen", "delete"]
+
+
+class TodoItemView(TypedDict):
+    id: int
+    title: str
+    done: bool
+
+
+class TodoView(TypedDict):
+    result: str
+    items: list[TodoItemView]
+    page: int
+    pages: int
 
 
 class CoreClient:
@@ -67,6 +81,36 @@ class CoreClient:
     async def admin_status(self, user_id: int, chat_id: int) -> str:
         data = await self._request_data({"action": "admin_status", "user_id": user_id, "chat_id": chat_id})
         return data["result"]
+
+    async def todo(
+        self,
+        operation: TodoOperation,
+        user_id: int,
+        chat_id: int,
+        *,
+        page: int = 1,
+        title: str | None = None,
+        item_id: int | None = None,
+    ) -> TodoView:
+        payload: dict[str, str | int] = {
+            "action": "todo", "operation": operation,
+            "user_id": user_id, "chat_id": chat_id, "page": page,
+        }
+        if title is not None:
+            payload["title"] = title
+        if item_id is not None:
+            payload["item_id"] = item_id
+        data = await self._request_data(payload)
+        items = data.get("items")
+        if (not isinstance(items, list) or not isinstance(data.get("page"), int)
+                or not isinstance(data.get("pages"), int)):
+            raise TypeError("Некорректный ответ ядра")
+        for item in items:
+            if (not isinstance(item, dict) or not isinstance(item.get("id"), int)
+                    or not isinstance(item.get("title"), str)
+                    or not isinstance(item.get("done"), bool)):
+                raise TypeError("Некорректный ответ ядра")
+        return cast(TodoView, data)
 
     async def _request_data(self, payload: dict[str, str | int | bool]) -> dict[str, object]:
         response = await self.client.post(self.url, json=payload)

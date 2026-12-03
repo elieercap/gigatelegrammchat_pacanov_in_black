@@ -3,12 +3,14 @@
 import asyncio
 import logging
 import secrets
+from dataclasses import asdict
 from sqlite3 import Error as SQLiteError
 from time import time
 
 from .assistant import AssistantService, CalendarProposal
 from .calendar_mcp import MCPError
 from .repository import SQLiteRepository
+from .todo_service import TodoOperation, TodoService, UserTodoTools
 
 CONFIRMATION_TTL = 600
 logger = logging.getLogger(__name__)
@@ -30,6 +32,7 @@ class ConversationService:
     ):
         self.assistant = assistant
         self.repository = repository
+        self.todos = TodoService(repository)
         self.owner_id = owner_id
         self.admin_ids = admin_ids
         self.user_locks = user_locks or tuple(asyncio.Lock() for _ in range(64))
@@ -45,18 +48,18 @@ class ConversationService:
             return {"result": await self.assistant.answer(text)}
         async with self.lock_for(user_id):
             confirmation_id = None
-            if user_id == self.owner_id:
-                result, proposal = await self.assistant.propose(text)
-                if proposal is not None:
-                    confirmation_id = self.confirmation_prefix + secrets.token_urlsafe(18)
-                    now = time()
-                    await asyncio.to_thread(
-                        self.repository.store_confirmation,
-                        confirmation_id, user_id, chat_id, proposal.name,
-                        proposal.arguments, now + CONFIRMATION_TTL, now,
-                    )
-            else:
-                result = await self.assistant.answer(text)
+            allow_calendar = user_id == self.owner_id
+            result, proposal = await self.assistant.respond(
+                text, todo=UserTodoTools(self.todos, user_id), allow_calendar=allow_calendar
+            )
+            if proposal is not None and allow_calendar:
+                confirmation_id = self.confirmation_prefix + secrets.token_urlsafe(18)
+                now = time()
+                await asyncio.to_thread(
+                    self.repository.store_confirmation,
+                    confirmation_id, user_id, chat_id, proposal.name,
+                    proposal.arguments, now + CONFIRMATION_TTL, now,
+                )
             await asyncio.to_thread(
                 self.repository.append_exchange, user_id, chat_id, text, result, time()
             )
@@ -67,6 +70,20 @@ class ConversationService:
 
     async def transcribe(self, audio: bytes) -> str:
         return await self.assistant.transcribe(audio)
+
+    async def todo(
+        self, user_id: int, chat_id: int, operation: TodoOperation, *,
+        page: int, title: str = "", item_id: int = 0,
+    ) -> dict[str, object]:
+        if user_id != chat_id:
+            raise TelegramAccessDenied("Список дел доступен в личном чате с ботом.")
+        async with self.lock_for(user_id):
+            message = ""
+            if operation != "list":
+                change = await self.todos.change(user_id, operation, title=title, item_id=item_id)
+                message = change.message
+            selection = await self.todos.list(user_id, 1 if operation == "add" else page)
+        return {"result": message, **asdict(selection)}
 
     async def user_settings(
         self, user_id: int, chat_id: int, show_transcript: bool | None = None
