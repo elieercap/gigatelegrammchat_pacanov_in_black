@@ -83,8 +83,9 @@ class GuardedConversationTests(IsolatedAsyncioTestCase):
         ]
         reply = await self.conversation.answer("Я хочу купить пасту", USER, USER)
         self.assertEqual(self.backend.chat.await_count, 3)
-        correction = self.backend.chat.await_args_list[1].args[0][-1]
-        self.assertEqual(correction, {"role": "user", "content": ACTION_CHECK_PROMPT})
+        # Мок хранит ссылку на общий список сообщений, поэтому ищем проверку в нём целиком.
+        messages = self.backend.chat.await_args_list[1].args[0]
+        self.assertIn({"role": "user", "content": ACTION_CHECK_PROMPT}, messages)
         self.assertIn("Паста", reply["result"])
         items, _count = self.repository.list_items("shopping", USER, 10, 0)
         self.assertEqual([item.title for item in items], ["Паста"])
