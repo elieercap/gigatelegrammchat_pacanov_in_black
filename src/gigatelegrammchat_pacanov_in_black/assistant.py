@@ -25,6 +25,7 @@ from .backends import EMPTY_ANSWER
 from .guardrails import SCOPE_PROMPT
 from .calendar_mcp import CALENDAR_TOOLS, CALENDAR_WRITE_TOOLS, CalendarMCP, MCPError
 from .list_service import UserListTools
+from .mail_tools import MailError, UnreadMailTools
 
 TZ = ZoneInfo("Asia/Yakutsk")
 WEEKDAYS = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
@@ -145,11 +146,10 @@ class AssistantBackend(Protocol):
 
 class AssistantService:
     def __init__(
-        self, backend: AssistantBackend, calendar: CalendarMCP | None = None, mail: object | None = None,
+        self, backend: AssistantBackend, calendar: CalendarMCP | None = None, mail: UnreadMailTools | None = None,
     ) -> None:
         self._backend = backend
         self._calendar = calendar
-        # Почта, как и календарь, принадлежит владельцу: доступ открывает тот же флаг allow_calendar.
         self._mail = mail
 
     @property
@@ -160,18 +160,20 @@ class AssistantService:
         return await self._backend.complete(_system_prompt(), text)
 
     async def propose(self, text: str) -> tuple[str, CalendarProposal | ReplyButtons | None]:
-        return await self._tool_loop(text, lists=None, allow_calendar=True)
+        return await self._tool_loop(text, lists=None, allow_calendar=True, allow_mail=False)
 
     async def respond(
         self, text: str, *, lists: UserListTools, allow_calendar: bool,
         history: list[ChatCompletionMessageParam], memory: str = "", progress: Progress | None = None,
+        allow_mail: bool | None = None,
     ) -> tuple[str, CalendarProposal | ReplyButtons | None]:
         return await self._tool_loop(
-            text, lists=lists, allow_calendar=allow_calendar, history=history, memory=memory, progress=progress
+            text, lists=lists, allow_calendar=allow_calendar, history=history, memory=memory, progress=progress,
+            allow_mail=allow_calendar if allow_mail is None else allow_mail,
         )
 
     async def _tool_loop(
-        self, text: str, *, lists: UserListTools | None, allow_calendar: bool,
+        self, text: str, *, lists: UserListTools | None, allow_calendar: bool, allow_mail: bool,
         history: list[ChatCompletionMessageParam] | None = None, memory: str = "",
         progress: Progress | None = None,
     ) -> tuple[str, CalendarProposal | ReplyButtons | None]:
@@ -185,7 +187,7 @@ class AssistantService:
                     descriptors.extend(("calendar", item) for item in await self._calendar.list_tools())
             except (MCPError, TimeoutError):
                 unavailable_calendar = True
-        if allow_calendar and self._mail is not None:
+        if allow_mail and self._mail is not None:
             try:
                 descriptors.extend(("mail", item) for item in await self._mail.list_tools())
             except MCPError:
@@ -392,6 +394,8 @@ class AssistantService:
     async def _read_tool(self, provider, name: str, arguments: dict, failure: str) -> str:
         try:
             result = await provider.call_tool(name, arguments)
+        except MailError as exc:
+            return str(exc)
         except MCPError:
             return failure
         if result.get("isError"):
