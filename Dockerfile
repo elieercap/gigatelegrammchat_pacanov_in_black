@@ -23,6 +23,8 @@ ENV PATH="/app/.venv/bin:$PATH" \
 RUN addgroup -S bot && adduser -S -G bot bot \
     && install -d -m 700 -o bot -g bot /home/bot-data
 COPY --from=builder /app/.venv /app/.venv
+ARG GIGABOT_REVISION=""
+ENV GIGABOT_REVISION=$GIGABOT_REVISION
 USER bot
 WORKDIR /home/bot
 CMD ["gigatelegrammchat-pacanov-in-black"]

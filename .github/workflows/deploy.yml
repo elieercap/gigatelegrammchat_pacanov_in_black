@@ -37,7 +37,7 @@ jobs:
         run: uvx ruff check --select E9,F63,F7,F82 --output-format=github .
 
       - name: Сборка Docker-образа
-        run: docker build --tag gigabot:ci .
+        run: docker build --build-arg "GIGABOT_REVISION=$GITHUB_SHA" --tag gigabot:ci .
 
       - name: Компиляция пакета и импорт бота в контейнере
         run: |
@@ -107,6 +107,7 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: GIGABOT_REVISION=${{ github.sha }}
           tags: |
             ${{ steps.image.outputs.name }}:dev
             ${{ steps.image.outputs.name }}:sha-${{ github.sha }}

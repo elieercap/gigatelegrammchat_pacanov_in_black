@@ -3,7 +3,9 @@
 import asyncio
 import logging
 import os
+import re
 from contextlib import aclosing, suppress
+from importlib.metadata import PackageNotFoundError, version
 from typing import Literal
 
 from aiogram import Bot, Dispatcher, F
@@ -22,6 +24,19 @@ from .core_client import CalendarDecision, CoreClient, TodoOperation, TodoView
 
 dp = Dispatcher()
 logger = logging.getLogger("harness.telegram")
+
+
+def project_version_text() -> str:
+    """Версия установленного пакета и короткий хеш коммита сборки."""
+    try:
+        installed_version = version("gigatelegrammchat-pacanov-in-black")
+    except PackageNotFoundError:
+        installed_version = "неизвестна"
+    result = f"Версия бота {installed_version}"
+    revision = os.getenv("GIGABOT_REVISION", "").strip()
+    if re.fullmatch(r"[0-9a-fA-F]{7,40}", revision):
+        result += f" ({revision[:7]})"
+    return result
 
 
 class CalendarConfirmation(CallbackData, prefix="cal"):
@@ -268,11 +283,19 @@ async def cmd_start(m: Message) -> None:
 @dp.message(Command("help"))
 async def cmd_help(m: Message) -> None:
     text = "Отправь текст или голосовое сообщение. Я отвечу текстом.\n\n"
-    text += "/start — начать разговор.\n/help — помощь.\n/myid — показать твой Telegram ID."
+    text += (
+        "/start — начать разговор.\n/help — помощь.\n"
+        "/version — версия бота.\n/myid — показать твой Telegram ID."
+    )
     if m.chat.type == ChatType.PRIVATE:
         text += "\n/todo — список задач.\n/todo add <название> — добавить задачу."
         text += "\n/settings — личные настройки.\n/delete_data — удалить сохранённые ботом данные."
     await m.answer(text)
+
+
+@dp.message(Command("version"))
+async def cmd_version(m: Message) -> None:
+    await m.answer(project_version_text())
 
 
 @dp.message(Command("settings"))
@@ -399,6 +422,7 @@ async def run_bot() -> None:
                 await bot.set_my_commands(
                     [BotCommand(command="start", description="Начать"),
                      BotCommand(command="help", description="Помощь"),
+                     BotCommand(command="version", description="Версия бота"),
                      BotCommand(command="todo", description="Список задач"),
                      BotCommand(command="settings", description="Настройки"),
                      BotCommand(command="myid", description="Мой Telegram ID"),
@@ -408,6 +432,7 @@ async def run_bot() -> None:
                 await bot.set_my_commands(
                     [BotCommand(command="start", description="Начать"),
                      BotCommand(command="help", description="Помощь"),
+                     BotCommand(command="version", description="Версия бота"),
                      BotCommand(command="myid", description="Мой Telegram ID")],
                     scope=BotCommandScopeAllGroupChats(),
                 )
