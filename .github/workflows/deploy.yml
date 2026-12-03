@@ -211,6 +211,9 @@ jobs:
           MAIL_IMAP_PORT: ${{ vars.MAIL_IMAP_PORT }}
           MAIL_IMAP_USER: ${{ vars.MAIL_IMAP_USER }}
           MAIL_IMAP_PASSWORD: ${{ secrets.MAIL_IMAP_PASSWORD }}
+          GMAIL_OAUTH_CLIENT_ID: ${{ vars.GMAIL_OAUTH_CLIENT_ID }}
+          GMAIL_OAUTH_CLIENT_SECRET: ${{ secrets.GMAIL_OAUTH_CLIENT_SECRET }}
+          GMAIL_OAUTH_REFRESH_TOKEN: ${{ secrets.GMAIL_OAUTH_REFRESH_TOKEN }}
         run: |
           for name in DEPLOY_SSH_KEY DEPLOY_HOST DEPLOY_KNOWN_HOSTS DEPLOY_USER; do
             if [[ -z "${!name}" ]]; then
@@ -265,7 +268,8 @@ jobs:
                        "ASSISTANT_OWNER_ID", "ASSISTANT_DEMO_ACCESS",
                        "GOOGLE_SERVICE_ACCOUNT_JSON", "GOOGLE_CALENDAR_WORK_ID",
                        "GOOGLE_CALENDAR_FAMILY_ID", "MAIL_IMAP_HOST", "MAIL_IMAP_PORT",
-                       "MAIL_IMAP_USER", "MAIL_IMAP_PASSWORD",
+                       "MAIL_IMAP_USER", "MAIL_IMAP_PASSWORD", "GMAIL_OAUTH_CLIENT_ID",
+                       "GMAIL_OAUTH_CLIENT_SECRET", "GMAIL_OAUTH_REFRESH_TOKEN",
                        *(("BOT_TOKEN",) if telegram_enabled else ())):
               value = os.environ[name]
               if any(ord(char) < 32 for char in value):

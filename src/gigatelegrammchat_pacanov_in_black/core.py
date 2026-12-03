@@ -26,8 +26,10 @@ from .assistant_router import ASSISTANT_PATH, create_assistant_router
 from .backends import BackendConfig, LLMBackend, selected_provider
 from .calendar_mcp import CalendarMCP
 from .conversation import ConversationService
+from .gmail import GMAIL_FIELDS, GmailMailTools
 from .google_calendar import GoogleCalendarTools
 from .mail_imap import ImapMailTools
+from .mail_tools import UnreadMailTools
 from .repository import SQLiteRepository
 from .site import create_router
 from .site.deployment import environment_status
@@ -154,7 +156,9 @@ class CoreRuntime:
                 owner_id = configured_owner
             except ValueError:
                 logger.warning("Календарь выключен. Проверьте CALENDAR_MCP_URL и CALENDAR_MCP_OWNER_ID.")
-        calendar, mail, owner_id, demo_access = self.configure_personal_tools(values, calendar, owner_id)
+        calendar, mail, owner_id, demo_access, gmail_owner_id = self.configure_personal_tools(
+            values, calendar, owner_id
+        )
         try:
             admin_ids = parse_telegram_admin_ids(values.get(TELEGRAM_ADMIN_IDS, ""))
         except ValueError:
@@ -163,7 +167,7 @@ class CoreRuntime:
         assistant = AssistantService(LLMBackend(config, http_client=self.model_client), calendar, mail)
         self.conversation = ConversationService(
             assistant, self.repository, owner_id, admin_ids=admin_ids, user_locks=self.user_locks,
-            demo_access=demo_access, alarms=self.alarm_store,
+            demo_access=demo_access, alarms=self.alarm_store, gmail_owner_id=gmail_owner_id,
         )
         self.active_model = config.chat_model
         bot_token = values.get("BOT_TOKEN", "").strip()
@@ -174,15 +178,17 @@ class CoreRuntime:
 
     def configure_personal_tools(
         self, values: dict[str, str], calendar: object | None, owner_id: int | None
-    ) -> tuple[object | None, ImapMailTools | None, int | None, bool]:
-        """Google-календари, почта IMAP и правило доступа к ним."""
+    ) -> tuple[object | None, UnreadMailTools | None, int | None, bool, int | None]:
+        """Google-календари, почта и правило доступа к ним."""
         demo_access = values.get("ASSISTANT_DEMO_ACCESS", "").strip().lower() in {"1", "true", "yes", "on"}
         owner_text = values.get("ASSISTANT_OWNER_ID", "").strip()
-        if owner_id is None and owner_text:
-            if owner_text.isdigit() and int(owner_text) > 0:
-                owner_id = int(owner_text)
-            else:
+        assistant_owner_id = None
+        if owner_text:
+            try:
+                assistant_owner_id, = parse_telegram_admin_ids(owner_text)
+            except ValueError:
                 logger.warning("ASSISTANT_OWNER_ID должен быть числовым Telegram ID.")
+        owner_id = owner_id or assistant_owner_id
         if calendar is None and values.get("GOOGLE_SERVICE_ACCOUNT_JSON", ""):
             try:
                 calendar = GoogleCalendarTools.from_settings(values, self.model_client)
@@ -190,7 +196,17 @@ class CoreRuntime:
             except ValueError as exc:
                 logger.warning("Google-календари выключены. %s", exc)
         mail = None
-        if any(values.get(name, "") for name in ("MAIL_IMAP_HOST", "MAIL_IMAP_USER", "MAIL_IMAP_PASSWORD")):
+        gmail_owner_id = None
+        if any(values.get(name) for name in GMAIL_FIELDS):
+            try:
+                if assistant_owner_id is None:
+                    raise ValueError("Для доступа к Gmail задайте ASSISTANT_OWNER_ID.")
+                mail = GmailMailTools.from_settings(values, self.model_client)
+                gmail_owner_id = assistant_owner_id
+                logger.info("Настроен Gmail API для владельца.")
+            except ValueError as exc:
+                logger.warning("Gmail выключен. %s", exc)
+        elif any(values.get(name) for name in ("MAIL_IMAP_HOST", "MAIL_IMAP_USER", "MAIL_IMAP_PASSWORD")):
             try:
                 mail = ImapMailTools.from_settings(values)
                 logger.info("Почта IMAP подключена (%s).", mail.host)
@@ -200,7 +216,7 @@ class CoreRuntime:
             logger.warning(
                 "Календари и почта никому не доступны: задайте ASSISTANT_OWNER_ID или ASSISTANT_DEMO_ACCESS=true."
             )
-        return calendar, mail, owner_id, demo_access
+        return calendar, mail, owner_id, demo_access, gmail_owner_id
 
     async def database_status(self) -> dict:
         try:

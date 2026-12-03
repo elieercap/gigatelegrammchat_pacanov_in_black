@@ -10,7 +10,8 @@
   const pageSize = 25;
   const sources = { telegram: "Telegram", admin_test: "Тестовый чат", system: "Ядро" };
   const actions = {
-    registration: "Регистрация", register: "Регистрация", answer: "Сообщение", voice: "Голосовое",
+    registration: "Регистрация", register: "Регистрация", start: "Запуск бота",
+    answer: "Сообщение", voice: "Голосовое", unread_mail: "Непрочитанные письма",
     reply_choice: "Быстрый ответ", chat: "Запрос к модели", transcribe: "Распознавание речи",
     transcribe_fallback: "Резервное распознавание речи", ocr: "Распознавание изображения",
     confirm: "Подтверждение", set_settings: "Настройки пользователя", settings: "Открытие настроек",
@@ -20,7 +21,7 @@
   };
   const statuses = {
     ok: ["Успешно", "good"], denied: ["Отклонено", "warn"], cancelled: ["Отменено", "warn"],
-    error: ["Ошибка", "error"], blocked: ["Отклонено", "warn"],
+    error: ["Ошибка", "error"], blocked: ["Отклонено", "warn"], pending: ["Ждёт подтверждения", "warn"],
   };
   const chartSeries = new Map();
   let offset = 0;
