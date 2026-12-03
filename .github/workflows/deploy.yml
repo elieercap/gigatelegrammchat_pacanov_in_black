@@ -276,6 +276,7 @@ jobs:
             GIGABOT_ENV_FILE="$PWD/$stage/.env" docker compose --project-directory "$PWD" --env-file "$stage/.env" \
               --env-file "$stage/.env.image" -f "$stage/compose.yaml" "$@"
           }
+          startup_timeout=120
           wait_for_core() {
             local endpoint port deadline
             endpoint=$(compose port gigabot 8765) || return 1
@@ -284,7 +285,7 @@ jobs:
               return 1
             fi
             port=${BASH_REMATCH[1]}
-            deadline=$((SECONDS + 60))
+            deadline=$((SECONDS + startup_timeout))
             while (( SECONDS < deadline )); do
               if timeout 4 bash -ec '
                 exec 3<>"/dev/tcp/127.0.0.1/$1"
@@ -297,7 +298,7 @@ jobs:
               fi
               sleep 1
             done
-            echo 'Ядро не ответило HTTP 200 на /healthz за 60 секунд.' >&2
+            echo "Ядро не ответило HTTP 200 на /healthz за ${startup_timeout} секунд." >&2
             return 1
           }
           diagnose() {
@@ -330,8 +331,8 @@ jobs:
             restore_previous
             exit 1
           fi
-          attempt=0
-          while [ "$attempt" -lt 30 ]; do
+          bot_deadline=$((SECONDS + startup_timeout))
+          while (( SECONDS < bot_deadline )); do
             if compose logs --no-color gigabot 2>&1 | grep -F 'Run polling for bot' >/dev/null; then
               compose ps
               mv -fT -- "$stage/compose.yaml" compose.yaml
@@ -339,10 +340,9 @@ jobs:
               mv -fT -- "$stage/.env.image" .env.image
               exit 0
             fi
-            attempt=$((attempt + 1))
-            sleep 1
+              sleep 1
           done
-          echo 'Бот не начал опрос Telegram. Проверьте логи на сервере.' >&2
+          echo "Бот не начал опрос Telegram за ${startup_timeout} секунд." >&2
           diagnose
           restore_previous
           exit 1
