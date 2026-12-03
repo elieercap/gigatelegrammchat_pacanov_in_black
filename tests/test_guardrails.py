@@ -6,6 +6,7 @@ from gigatelegrammchat_pacanov_in_black.guardrails import (
     answer_has_code,
     check_answer,
     check_request,
+    claims_action,
 )
 
 BLOCKED = [
@@ -88,6 +89,28 @@ class GuardrailTests(TestCase):
             with self.subTest(text=text[:30]):
                 self.assertEqual(check_answer(text), text)
 
-    def test_scope_prompt_names_refusal(self) -> None:
-        self.assertIn("Не пиши программный код", SCOPE_PROMPT)
-        self.assertIn(REFUSAL, SCOPE_PROMPT)
+    def test_scope_prompt_allows_assistant_tasks_and_has_no_canned_refusal(self) -> None:
+        # Готовый текст отказа в промпте заставлял слабую модель отказывать и в своих задачах.
+        self.assertNotIn(REFUSAL, SCOPE_PROMPT)
+        self.assertIn("Отказывай только в явно посторонних просьбах", SCOPE_PROMPT)
+        self.assertIn("хочу купить пасту", SCOPE_PROMPT)
+
+    def test_action_claims(self) -> None:
+        claims = [
+            "Хорошо, я добавил пасту в список покупок. Что-нибудь ещё?",
+            "Будильник поставлен на 23:30.",
+            "Записала встречу к врачу.",
+            "Я перенёс созвон на 16:00",
+        ]
+        not_claims = [
+            "Я не добавил пасту: уточни количество.",
+            "В списке покупок: молоко, хлеб.",
+            "Добавить пасту в покупки?",
+            "Календари пока не подключены, поэтому событий я не вижу.",
+        ]
+        for text in claims:
+            with self.subTest(text=text):
+                self.assertTrue(claims_action(text))
+        for text in not_claims:
+            with self.subTest(text=text):
+                self.assertFalse(claims_action(text))
