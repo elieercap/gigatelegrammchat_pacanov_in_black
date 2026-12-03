@@ -19,7 +19,7 @@ from openai.types.chat import (
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 
-from .agent_protocol import Progress, Stage
+from .agent_protocol import MAX_REPLY_LABEL, MAX_REPLY_OPTIONS, REPLY_BUTTON_TOOL, Progress, Stage
 from .backends import EMPTY_ANSWER
 from .calendar_mcp import CALENDAR_TOOLS, CALENDAR_WRITE_TOOLS, CalendarMCP, MCPError
 from .list_service import UserListTools
@@ -51,6 +51,31 @@ LISTS_PROMPT = (
     "текущего сообщения или подписи. Ответ об изменении списка формируется из фактического "
     "результата инструмента. Выполни другие запрошенные вызовы перед завершением."
 )
+REPLY_BUTTON_PROMPT = (
+    "Если пользователю нужно выбрать один из нескольких коротких вариантов, подтвердить смысл "
+    "уточнения или дать обратную связь, можешь предложить кнопки инструментом offer_reply_buttons. "
+    "В message помести текст ответа и вопрос, чтобы варианты были понятны без дополнительных "
+    "сообщений. Вариант кнопки должен ясно сообщать, что выбирает пользователь. "
+    "При нажатии поле «выбранная кнопка» содержит точный текст выбора пользователя, "
+    "а «сообщение с кнопками» содержит видимый контекст предыдущего ответа. "
+    "При изменениях календаря используй предусмотренное отдельное подтверждение."
+)
+REPLY_BUTTON_DESCRIPTOR = {
+    "name": REPLY_BUTTON_TOOL,
+    "description": "Показать текст ответа и от двух до четырёх вариантов для выбора или оценки.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "message": {"type": "string", "minLength": 1, "maxLength": 1500},
+            "options": {
+                "type": "array", "minItems": 2, "maxItems": MAX_REPLY_OPTIONS,
+                "items": {"type": "string", "minLength": 1, "maxLength": MAX_REPLY_LABEL},
+            },
+        },
+        "required": ["message", "options"],
+        "additionalProperties": False,
+    },
+}
 CALENDAR_UNAVAILABLE = (
     " Календарь сейчас недоступен. Если вопрос про события, сообщи об этом и не выдумывай данные."
 )
@@ -65,6 +90,12 @@ CALENDAR_ACTIONS = {
 class CalendarProposal:
     name: str
     arguments: dict
+
+
+@dataclass(frozen=True)
+class ReplyButtons:
+    message: str
+    options: list[str]
 
 
 class AssistantBackend(Protocol):
@@ -89,13 +120,13 @@ class AssistantService:
     async def answer(self, text: str) -> str:
         return await self._backend.complete(_system_prompt(), text)
 
-    async def propose(self, text: str) -> tuple[str, CalendarProposal | None]:
+    async def propose(self, text: str) -> tuple[str, CalendarProposal | ReplyButtons | None]:
         return await self._tool_loop(text, lists=None, allow_calendar=True)
 
     async def respond(
         self, text: str, *, lists: UserListTools, allow_calendar: bool,
         history: list[ChatCompletionMessageParam], progress: Progress | None = None,
-    ) -> tuple[str, CalendarProposal | None]:
+    ) -> tuple[str, CalendarProposal | ReplyButtons | None]:
         return await self._tool_loop(
             text, lists=lists, allow_calendar=allow_calendar, history=history, progress=progress
         )
@@ -103,7 +134,7 @@ class AssistantService:
     async def _tool_loop(
         self, text: str, *, lists: UserListTools | None, allow_calendar: bool,
         history: list[ChatCompletionMessageParam] | None = None, progress: Progress | None = None,
-    ) -> tuple[str, CalendarProposal | None]:
+    ) -> tuple[str, CalendarProposal | ReplyButtons | None]:
         deadline = asyncio.get_running_loop().time() + MODEL_LOOP_TIMEOUT
         system = _system_prompt()
         descriptors = []
@@ -116,6 +147,7 @@ class AssistantService:
                 unavailable_calendar = True
         if lists is not None:
             descriptors.extend(("lists", item) for item in lists.descriptors)
+            descriptors.append(("reply_buttons", REPLY_BUTTON_DESCRIPTOR))
 
         tools: list[ChatCompletionFunctionToolParam] = []
         validators = {}
@@ -147,7 +179,7 @@ class AssistantService:
         if not tools:
             suffix = CALENDAR_UNAVAILABLE if unavailable_calendar else ""
             return await self._backend.complete(system + suffix, text), None
-        prompts = [LISTS_PROMPT] if lists is not None else []
+        prompts = [LISTS_PROMPT, REPLY_BUTTON_PROMPT] if lists is not None else []
         if calendar_tools_available:
             prompts.append(CALENDAR_PROMPT)
         if unavailable_calendar:
@@ -160,6 +192,7 @@ class AssistantService:
         remaining = MAX_TOOL_CALLS
         changes: list[str] = []
         views_after_change: list[str] = []
+        reply_buttons: ReplyButtons | None = None
 
         def list_report() -> str:
             return "\n".join(changes + views_after_change)
@@ -169,10 +202,14 @@ class AssistantService:
                 async with asyncio.timeout_at(deadline):
                     response = await self._backend.chat(messages, tools if remaining else None)
             except (APIError, TimeoutError):
+                if reply_buttons is not None:
+                    return "\n\n".join(filter(None, (list_report(), reply_buttons.message))), reply_buttons
                 if changes:
                     return list_report(), None
                 raise
             if not remaining or response is None or not response.tool_calls:
+                if reply_buttons is not None:
+                    return "\n\n".join(filter(None, (list_report(), reply_buttons.message))), reply_buttons
                 answer = response.content.strip() if response and response.content else ""
                 return (list_report() or answer or EMPTY_ANSWER), None
             calls = response.tool_calls[:remaining]
@@ -202,6 +239,16 @@ class AssistantService:
                                 if changes:
                                     return list_report(), None
                                 raise
+                        elif owners[name] == "reply_buttons":
+                            caption = arguments["message"].strip()
+                            options = [" ".join(label.split()) for label in arguments["options"]]
+                            if caption and all(options) and len({label.casefold() for label in options}) == len(options):
+                                reply_buttons = ReplyButtons(caption, options)
+                                if progress is not None:
+                                    progress(Stage.REPLY_OPTIONS)
+                                result = "Кнопки подготовлены. Пользователь ещё не выбрал вариант."
+                            else:
+                                result = "Для кнопок нужны разные непустые варианты и текст ответа."
                         elif lists is not None:
                             stage = lists.stage(name)
                             if progress is not None:

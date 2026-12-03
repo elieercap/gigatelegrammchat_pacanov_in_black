@@ -1,13 +1,14 @@
 """Клиент прикладных операций в процессе ядра."""
 
 import json
+from dataclasses import dataclass
 from base64 import b64encode
 from collections.abc import Awaitable, Callable
 from typing import Literal, TypedDict, cast
 
 import httpx
 
-from .agent_protocol import ListKind, ListOperation, PROGRESS_MEDIA_TYPE, Stage
+from .agent_protocol import MAX_REPLY_LABEL, MAX_REPLY_OPTIONS, ListKind, ListOperation, PROGRESS_MEDIA_TYPE, Stage
 
 CalendarDecision = Literal["confirm", "cancel"]
 ShowProgress = Callable[[Stage], Awaitable[None]]
@@ -24,6 +25,19 @@ class ListView(TypedDict):
     items: list[ListItemView]
     page: int
     pages: int
+
+
+@dataclass(frozen=True)
+class ReplyOptions:
+    id: str
+    options: list[str]
+
+
+@dataclass(frozen=True)
+class AgentReply:
+    text: str
+    confirmation_id: str | None = None
+    reply_options: ReplyOptions | None = None
 
 
 class CoreActionError(RuntimeError):
@@ -45,22 +59,30 @@ class CoreClient:
 
     async def answer_for_user(
         self, text: str, user_id: int, chat_id: int, *, progress: ShowProgress
-    ) -> tuple[str, str | None]:
+    ) -> AgentReply:
         return await self._stream_answer(
             {"action": "answer", "text": text, "user_id": user_id, "chat_id": chat_id}, progress
         )
 
     async def answer_photo(
         self, image: bytes, caption: str, user_id: int, chat_id: int, *, progress: ShowProgress
-    ) -> tuple[str, str | None]:
+    ) -> AgentReply:
         return await self._stream_answer({
             "action": "photo", "image": b64encode(image).decode("ascii"), "caption": caption,
             "user_id": user_id, "chat_id": chat_id,
         }, progress)
 
+    async def choose_reply(
+        self, choice_id: str, option: int, user_id: int, chat_id: int, *, progress: ShowProgress
+    ) -> AgentReply:
+        return await self._stream_answer({
+            "action": "reply_choice", "choice_id": choice_id, "option": option,
+            "user_id": user_id, "chat_id": chat_id,
+        }, progress)
+
     async def _stream_answer(
         self, payload: dict[str, str | int], progress: ShowProgress
-    ) -> tuple[str, str | None]:
+    ) -> AgentReply:
         async with self.client.stream(
             "POST", self.url, json=payload, headers={"Accept": PROGRESS_MEDIA_TYPE}, timeout=85,
         ) as response:
@@ -72,7 +94,8 @@ class CoreClient:
                     continue
                 if event["status"] != 200:
                     raise CoreActionError(event["detail"])
-                return self._read_answer(event)
+                text, confirmation_id = self._read_answer(event)
+                return AgentReply(text, confirmation_id, self._read_reply_options(event))
         raise CoreActionError("Ядро завершило соединение без ответа.")
 
     async def resolve_confirmation(
@@ -172,6 +195,20 @@ class CoreClient:
         if not isinstance(result, str) or (confirmation_id is not None and not isinstance(confirmation_id, str)):
             raise TypeError("Некорректный ответ ядра")
         return result, confirmation_id
+
+    @staticmethod
+    def _read_reply_options(data: dict[str, object]) -> ReplyOptions | None:
+        buttons = data.get("reply_buttons")
+        if buttons is None:
+            return None
+        if not isinstance(buttons, dict):
+            raise TypeError("Некорректный ответ ядра")
+        choice_id, options = buttons.get("id"), buttons.get("options")
+        if (not isinstance(choice_id, str) or len(choice_id) != 36
+                or not isinstance(options, list) or not 2 <= len(options) <= MAX_REPLY_OPTIONS
+                or any(not isinstance(label, str) or not 1 <= len(label) <= MAX_REPLY_LABEL for label in options)):
+            raise TypeError("Некорректные варианты ответа")
+        return ReplyOptions(choice_id, options)
 
     async def aclose(self) -> None:
         await self.client.aclose()

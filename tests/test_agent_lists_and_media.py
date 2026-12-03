@@ -1,3 +1,4 @@
+import asyncio
 import json
 from base64 import b64encode
 from io import BytesIO
@@ -5,15 +6,18 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
+from aiogram.types import Message
 from openai.types.chat import ChatCompletionMessage
 
 from gigatelegrammchat_pacanov_in_black.agent_protocol import Stage
 from gigatelegrammchat_pacanov_in_black.assistant import AssistantService
 from gigatelegrammchat_pacanov_in_black.backends import BackendConfig, LLMBackend
-from gigatelegrammchat_pacanov_in_black.bot import on_voice, temporary_progress
+from gigatelegrammchat_pacanov_in_black.bot import (
+    ReplyChoice, on_reply_choice, on_voice, response_keyboard, temporary_progress,
+)
 from gigatelegrammchat_pacanov_in_black.conversation import ConversationService
 from gigatelegrammchat_pacanov_in_black.core import CoreRuntime, create_app
 from gigatelegrammchat_pacanov_in_black.core_client import CoreClient
@@ -54,8 +58,8 @@ class AgentIntegrationTests(IsolatedAsyncioTestCase):
 
     async def test_photo_then_context_tool_batch_with_stream_and_owner_isolation(self) -> None:
         progress = AsyncMock()
-        result, _ = await self.core.answer_photo(JPEG, "", 101, 101, progress=progress)
-        self.assertIn("Молоко", result)
+        response = await self.core.answer_photo(JPEG, "", 101, 101, progress=progress)
+        self.assertIn("Молоко", response.text)
         progress.assert_awaited_once_with(Stage.OCR)
         self.backend.chat.assert_not_awaited()
 
@@ -72,8 +76,8 @@ class AgentIntegrationTests(IsolatedAsyncioTestCase):
 
         self.backend.chat.side_effect = chat
         progress.reset_mock()
-        result, _ = await self.core.answer_for_user("Добавь это в покупки", 101, 101, progress=progress)
-        self.assertIn("2 кг яблок", result)
+        response = await self.core.answer_for_user("Добавь это в покупки", 101, 101, progress=progress)
+        self.assertIn("2 кг яблок", response.text)
         self.assertEqual([call.args[0] for call in progress.await_args_list], [
             Stage.CONTEXT, Stage.SHOPPING_WRITE,
         ])
@@ -127,8 +131,8 @@ class AgentIntegrationTests(IsolatedAsyncioTestCase):
         status = SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
         message = SimpleNamespace(answer=AsyncMock(return_value=status))
         async with temporary_progress(message, "Обрабатываю запрос") as progress:
-            result, _ = await self.core.answer_for_user("Молоко куплено", 101, 101, progress=progress)
-        self.assertEqual(result, "Покупка отмечена купленной. Молоко 2 л (#1)")
+            response = await self.core.answer_for_user("Молоко куплено", 101, 101, progress=progress)
+        self.assertEqual(response.text, "Покупка отмечена купленной. Молоко 2 л (#1)")
         message.answer.assert_awaited_once()
         labels = [call.args[0] for call in status.edit_text.await_args_list]
         self.assertIn("⏳ Ищу в списке покупок", labels)
@@ -160,6 +164,51 @@ class AgentIntegrationTests(IsolatedAsyncioTestCase):
                 await progress(Stage.CONTEXT)
                 raise TimeoutError
         status.delete.assert_awaited_once()
+
+    async def test_agent_buttons_preserve_choice_context_and_are_single_use(self) -> None:
+        progress = AsyncMock()
+        prompt = "В какой список сохранить молоко?"
+        self.backend.chat.side_effect = [
+            tool_call("offer_reply_buttons", {"message": prompt, "options": ["В покупки", "В дела"]}),
+            ChatCompletionMessage(role="assistant", content=""),
+        ]
+        response = await self.core.answer_for_user("Предложи варианты для молока", 101, 101, progress=progress)
+        self.assertEqual(response.text, prompt)
+        self.assertIn(Stage.REPLY_OPTIONS, [call.args[0] for call in progress.await_args_list])
+        keyboard = response_keyboard(response)
+        self.assertEqual([row[0].text for row in keyboard.inline_keyboard], ["В покупки", "В дела"])
+        callback = ReplyChoice.unpack(keyboard.inline_keyboard[0][0].callback_data)
+        rejected = await self.core.choose_reply(callback.id, 0, 102, 102, progress=progress)
+        self.assertIn("Кнопка больше недоступна", rejected.text)
+        invalid = await self.core.choose_reply(callback.id, 2, 101, 101, progress=progress)
+        self.assertIn("Кнопка больше недоступна", invalid.text)
+
+        async def followup(messages, _tools):
+            if messages[-1]["role"] == "tool":
+                return ChatCompletionMessage(role="assistant", content="Сохранено.")
+            choice = json.loads(messages[-1]["content"])
+            self.assertEqual(choice, {"выбранная кнопка": "В покупки", "сообщение с кнопками": prompt})
+            self.assertIn(prompt, messages[2]["content"])
+            return tool_call("add_to_shopping_list", {"title": "Молоко"})
+
+        self.backend.chat.side_effect = followup
+        status = SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
+        message = Message.model_validate({"message_id": 1, "date": 0, "chat": {"id": 101, "type": "private"}})
+        query = SimpleNamespace(message=message, from_user=SimpleNamespace(id=101), answer=AsyncMock())
+        with (patch.object(Message, "answer", AsyncMock(return_value=status)) as sent,
+              patch.object(Message, "edit_reply_markup", AsyncMock()) as cleared):
+            await on_reply_choice(query, callback, self.core)
+        query.answer.assert_awaited_once()
+        cleared.assert_awaited_once_with(reply_markup=None)
+        self.assertIn("Покупка добавлена. Молоко", sent.await_args.args[0])
+        status.delete.assert_awaited_once()
+        repeated = await asyncio.gather(*[
+            self.core.choose_reply(callback.id, option, 101, 101, progress=progress)
+            for option in (0, 1)
+        ])
+        self.assertTrue(all("Кнопка больше недоступна" in item.text for item in repeated))
+        items = await self.core.personal_list("shopping", "list", 101, 101)
+        self.assertEqual([item["title"] for item in items["items"]], ["Молоко"])
 
     async def test_group_cannot_request_ocr_or_use_private_context(self) -> None:
         await self.core.answer_photo(JPEG, "", 101, 101, progress=AsyncMock())

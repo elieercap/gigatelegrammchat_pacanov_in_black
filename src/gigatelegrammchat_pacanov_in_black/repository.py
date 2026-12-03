@@ -13,7 +13,7 @@ from tempfile import mkstemp
 
 from cryptography.fernet import Fernet
 
-from .agent_protocol import ListKind
+from .agent_protocol import REPLY_BUTTON_TOOL, ListKind
 
 MAX_PENDING_CONFIRMATIONS = 100
 LIST_TABLES: dict[ListKind, str] = {"todo": "todo_list", "shopping": "shopping_list"}
@@ -318,11 +318,12 @@ class SQLiteRepository:
                 DELETE FROM pending_confirmations
                 WHERE rowid IN (
                     SELECT rowid FROM pending_confirmations
+                    WHERE (name = ?) = ?
                     ORDER BY expires_at DESC, rowid DESC
                     LIMIT -1 OFFSET ?
                 )
                 """,
-                (MAX_PENDING_CONFIRMATIONS,),
+                (REPLY_BUTTON_TOOL, name == REPLY_BUTTON_TOOL, MAX_PENDING_CONFIRMATIONS),
             )
 
     def take_confirmation(
@@ -333,18 +334,46 @@ class SQLiteRepository:
                 """
                 DELETE FROM pending_confirmations
                 WHERE confirmation_id = ? AND user_id = ? AND chat_id = ? AND expires_at > ?
+                    AND name != ?
                 RETURNING name, arguments
                 """,
-                (confirmation_id, self._user_scope(user_id), self._chat_scope(user_id, chat_id), now),
+                (
+                    confirmation_id, self._user_scope(user_id), self._chat_scope(user_id, chat_id),
+                    now, REPLY_BUTTON_TOOL,
+                ),
             ).fetchone()
             if row is None:
                 return None
             name, encoded = row
             return name, self._decrypt(encoded)
 
+    def take_reply_option(
+        self, choice_id: str, user_id: int, chat_id: int, index: int, now: float
+    ) -> tuple[str, str] | None:
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT arguments FROM pending_confirmations
+                WHERE confirmation_id = ? AND user_id = ? AND chat_id = ?
+                    AND expires_at > ? AND name = ?
+                """,
+                (choice_id, self._user_scope(user_id), self._chat_scope(user_id, chat_id),
+                 now, REPLY_BUTTON_TOOL),
+            ).fetchone()
+            if row is None:
+                return None
+            data = self._decrypt(row[0])
+            if not 0 <= index < len(data["options"]):
+                return None
+            connection.execute(
+                "DELETE FROM pending_confirmations WHERE confirmation_id = ?", (choice_id,)
+            )
+            return data["message"], data["options"][index]
+
     def clear_confirmations(self) -> None:
         with self._connection() as connection:
-            connection.execute("DELETE FROM pending_confirmations")
+            connection.execute("DELETE FROM pending_confirmations WHERE name != ?", (REPLY_BUTTON_TOOL,))
 
     def status(self, now: float) -> dict[str, str | int]:
         with self._connection() as connection:
@@ -354,11 +383,11 @@ class SQLiteRepository:
                     (SELECT COUNT(*) FROM users),
                     (SELECT COUNT(*) FROM sessions),
                     (SELECT COUNT(*) FROM messages),
-                    (SELECT COUNT(*) FROM pending_confirmations WHERE expires_at > ?),
+                    (SELECT COUNT(*) FROM pending_confirmations WHERE expires_at > ? AND name != ?),
                     (SELECT COUNT(*) FROM shopping_list),
                     (SELECT COUNT(*) FROM todo_list)
                 """,
-                (now,),
+                (now, REPLY_BUTTON_TOOL),
             ).fetchone()
         return {
             "status": "ok",

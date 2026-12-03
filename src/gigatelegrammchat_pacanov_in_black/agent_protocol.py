@@ -12,6 +12,9 @@ MAX_LIST_PAGE = 1_000_000_000
 MAX_ITEM_TITLE = 240
 MAX_IMAGE_SIZE = 8 * 1024 * 1024
 PROGRESS_MEDIA_TYPE = "application/x-ndjson"
+REPLY_BUTTON_TOOL = "offer_reply_buttons"
+MAX_REPLY_OPTIONS = 4
+MAX_REPLY_LABEL = 60
 
 
 class Stage(StrEnum):
@@ -22,6 +25,7 @@ class Stage(StrEnum):
     SHOPPING_READ = "shopping_read"
     SHOPPING_WRITE = "shopping_write"
     CALENDAR = "calendar"
+    REPLY_OPTIONS = "reply_options"
 
 
 Progress = Callable[[Stage], None]

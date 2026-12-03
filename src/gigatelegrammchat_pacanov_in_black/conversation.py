@@ -8,15 +8,17 @@ from dataclasses import asdict
 from sqlite3 import Error as SQLiteError
 from time import time
 
+from openai import APIError
 from openai.types.chat import ChatCompletionMessageParam
 
-from .agent_protocol import ListKind, ListOperation, Progress, Stage
-from .assistant import AssistantService, CalendarProposal
+from .agent_protocol import REPLY_BUTTON_TOOL, ListKind, ListOperation, Progress, Stage
+from .assistant import AssistantService, CalendarProposal, ReplyButtons
 from .calendar_mcp import MCPError
 from .repository import SQLiteRepository
 from .list_service import LIST_NAMES, ListService, UserListTools
 
 CONFIRMATION_TTL = 600
+REPLY_OPTIONS_TTL = 24 * 60 * 60
 HISTORY_MESSAGES = 12
 HISTORY_CHARS_PER_MESSAGE = 3_000
 logger = logging.getLogger(__name__)
@@ -49,7 +51,7 @@ class ConversationService:
 
     async def answer(
         self, text: str, user_id: int | None, chat_id: int | None, *, progress: Progress | None = None
-    ) -> dict[str, str]:
+    ) -> dict[str, object]:
         if user_id is None or chat_id != user_id:
             return {"result": await self.assistant.answer(text)}
         async with self.lock_for(user_id):
@@ -58,7 +60,7 @@ class ConversationService:
     async def answer_photo(
         self, image: bytes, mime_type: str, caption: str, user_id: int, chat_id: int, *,
         progress: Progress | None = None,
-    ) -> dict[str, str]:
+    ) -> dict[str, object]:
         if user_id != chat_id:
             raise TelegramAccessDenied("Распознавание фото доступно в личном чате с ботом.")
         async with self.lock_for(user_id):
@@ -81,7 +83,7 @@ class ConversationService:
 
     async def _answer_private(
         self, text: str, user_id: int, progress: Progress | None
-    ) -> dict[str, str]:
+    ) -> dict[str, object]:
         if progress is not None:
             progress(Stage.CONTEXT)
         stored = await asyncio.to_thread(self.repository.history, user_id, user_id, HISTORY_MESSAGES)
@@ -95,8 +97,8 @@ class ConversationService:
             text, lists=UserListTools(self.lists, user_id), allow_calendar=allow_calendar,
             history=history, progress=progress,
         )
-        response = {"result": result}
-        if proposal is not None and allow_calendar:
+        response: dict[str, object] = {"result": result}
+        if isinstance(proposal, CalendarProposal) and allow_calendar:
             confirmation_id = self.confirmation_prefix + secrets.token_urlsafe(18)
             now = time()
             await asyncio.to_thread(
@@ -105,8 +107,43 @@ class ConversationService:
                 proposal.arguments, now + CONFIRMATION_TTL, now,
             )
             response["confirmation_id"] = confirmation_id
+        elif isinstance(proposal, ReplyButtons):
+            choice_id = secrets.token_urlsafe(27)
+            now = time()
+            await asyncio.to_thread(
+                self.repository.store_confirmation,
+                choice_id, user_id, user_id, REPLY_BUTTON_TOOL,
+                {"message": proposal.message, "options": proposal.options}, now + REPLY_OPTIONS_TTL, now,
+            )
+            response["reply_buttons"] = {"id": choice_id, "options": proposal.options}
         await self._save_exchange(user_id, text, result)
         return response
+
+    async def choose_reply(
+        self, choice_id: str, option: int, user_id: int, chat_id: int, *, progress: Progress | None = None
+    ) -> dict[str, object]:
+        if user_id != chat_id:
+            raise TelegramAccessDenied("Кнопки доступны в личном чате с ботом.")
+        async with self.lock_for(user_id):
+            selection = await asyncio.to_thread(
+                self.repository.take_reply_option, choice_id, user_id, chat_id, option, time()
+            )
+            if selection is None:
+                return {"result": "Кнопка больше недоступна. Можно ответить сообщением."}
+            message, choice = selection
+            text = json.dumps(
+                {"выбранная кнопка": choice, "сообщение с кнопками": message},
+                ensure_ascii=False,
+            )
+            try:
+                return await self._answer_private(text, user_id, progress)
+            except (APIError, TimeoutError):
+                logger.warning("Модель недоступна после выбора варианта ответа.")
+                result = "Выбор сохранён. Сейчас не удалось продолжить разговор."
+                await asyncio.to_thread(
+                    self.repository.append_exchange, user_id, user_id, text, result, time()
+                )
+                return {"result": result}
 
     async def _save_exchange(self, user_id: int, text: str, result: str) -> None:
         try:

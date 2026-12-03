@@ -15,7 +15,7 @@ from openai import APIError, APITimeoutError
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 from .agent_protocol import (
-    MAX_IMAGE_SIZE, MAX_ITEM_ID, MAX_ITEM_TITLE, MAX_LIST_PAGE, PROGRESS_MEDIA_TYPE,
+    MAX_IMAGE_SIZE, MAX_ITEM_ID, MAX_ITEM_TITLE, MAX_LIST_PAGE, MAX_REPLY_OPTIONS, PROGRESS_MEDIA_TYPE,
     ListOperation, Progress, Stage,
 )
 from .backends import IncompleteTranscription, OCRUnavailable
@@ -62,6 +62,12 @@ class PhotoRequest(UserRequest):
     caption: str = Field(default="", max_length=4096)
 
 
+class ReplyChoiceRequest(UserRequest):
+    action: Literal["reply_choice"]
+    choice_id: str = Field(pattern=r"^[A-Za-z0-9_-]{36}$")
+    option: int = Field(ge=0, lt=MAX_REPLY_OPTIONS, strict=True)
+
+
 class ConfirmationRequest(UserRequest):
     action: Literal["confirm", "cancel"]
     confirmation_id: str = Field(pattern=r"^[A-Za-z0-9_-]{36}$")
@@ -102,8 +108,9 @@ class ListRequest(UserRequest):
 
 Action = (
     AnswerRequest | PhotoRequest | TranscribeRequest | ConfirmationRequest | DeleteDataRequest
-    | GetSettingsRequest | SetSettingsRequest | AdminStatusRequest | ListRequest
+    | GetSettingsRequest | SetSettingsRequest | AdminStatusRequest | ListRequest | ReplyChoiceRequest
 )
+AgentRequest = AnswerRequest | PhotoRequest | ReplyChoiceRequest
 AssistantRequest = TypeAdapter(Annotated[Action, Field(discriminator="action")])
 
 
@@ -149,7 +156,7 @@ async def perform_action(
     payload: Action, service: ConversationService, progress: Progress | None = None
 ) -> dict[str, object]:
     try:
-        async with asyncio.timeout(78 if isinstance(payload, (AnswerRequest, PhotoRequest)) else 45):
+        async with asyncio.timeout(78 if isinstance(payload, AgentRequest) else 45):
             if isinstance(payload, AnswerRequest):
                 return await service.answer(
                     payload.text, payload.user_id, payload.chat_id, progress=progress
@@ -159,6 +166,10 @@ async def perform_action(
                 return await service.answer_photo(
                     image, mime_type, payload.caption.strip(), payload.user_id, payload.chat_id,
                     progress=progress,
+                )
+            if isinstance(payload, ReplyChoiceRequest):
+                return await service.choose_reply(
+                    payload.choice_id, payload.option, payload.user_id, payload.chat_id, progress=progress
                 )
             if isinstance(payload, ConfirmationRequest):
                 result = await service.resolve(
@@ -195,7 +206,7 @@ async def perform_action(
 
 
 async def stream_answer(
-    payload: AnswerRequest | PhotoRequest, service: ConversationService
+    payload: AgentRequest, service: ConversationService
 ) -> AsyncIterator[str]:
     events: asyncio.Queue[dict[str, object]] = asyncio.Queue()
 
@@ -241,7 +252,7 @@ def create_assistant_router(
         service = get_conversation()
         if service is None:
             raise HTTPException(503, "Настройте провайдера модели.")
-        if (isinstance(payload, (AnswerRequest, PhotoRequest))
+        if (isinstance(payload, AgentRequest)
                 and request.headers.get("Accept") == PROGRESS_MEDIA_TYPE):
             return StreamingResponse(stream_answer(payload, service), media_type=PROGRESS_MEDIA_TYPE)
         return await perform_action(payload, service)

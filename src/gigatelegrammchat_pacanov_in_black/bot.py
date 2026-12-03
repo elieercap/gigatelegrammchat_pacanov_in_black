@@ -22,7 +22,7 @@ from aiogram.utils.token import TokenValidationError
 import httpx
 
 from .agent_protocol import MAX_IMAGE_SIZE, MAX_ITEM_TITLE, ListKind, ListOperation, Stage
-from .core_client import CalendarDecision, CoreActionError, CoreClient, ListView, ShowProgress
+from .core_client import AgentReply, CalendarDecision, CoreActionError, CoreClient, ListView, ShowProgress
 
 dp = Dispatcher()
 logger = logging.getLogger("harness.telegram")
@@ -34,6 +34,7 @@ _STAGE_LABELS = {
     Stage.SHOPPING_READ: "Ищу в списке покупок",
     Stage.SHOPPING_WRITE: "Обновляю список покупок",
     Stage.CALENDAR: "Проверяю календарь",
+    Stage.REPLY_OPTIONS: "Готовлю варианты ответа",
 }
 _LIST_LABELS = {"todo": "Список задач", "shopping": "Список покупок"}
 _IMAGE_MIME_TYPES = {"image/jpeg", "image/png", "image/webp"}
@@ -55,6 +56,11 @@ def project_version_text() -> str:
 class CalendarConfirmation(CallbackData, prefix="cal"):
     action: CalendarDecision
     confirmation_id: str
+
+
+class ReplyChoice(CallbackData, prefix="reply"):
+    id: str
+    option: int
 
 
 class TranscriptSetting(CallbackData, prefix="setting"):
@@ -86,6 +92,20 @@ def confirmation_keyboard(confirmation_id: str) -> InlineKeyboardMarkup:
             ).pack(),
         ),
     ]])
+
+
+def response_keyboard(response: AgentReply) -> InlineKeyboardMarkup | None:
+    if response.confirmation_id is not None:
+        return confirmation_keyboard(response.confirmation_id)
+    if response.reply_options is None:
+        return None
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=label,
+            callback_data=ReplyChoice(id=response.reply_options.id, option=option).pack(),
+        )]
+        for option, label in enumerate(response.reply_options.options)
+    ])
 
 
 @asynccontextmanager
@@ -120,21 +140,24 @@ async def temporary_progress(message: Message, initial: str) -> AsyncIterator[Sh
                             await status.delete()
 
 
-async def send_answer(m: Message, text: str, confirmation_id: str | None = None) -> None:
+async def send_answer(
+    m: Message, text: str, *, keyboard: InlineKeyboardMarkup | None = None
+) -> None:
     # Telegram считает UTF-16, поэтому 2 000 кодовых точек укладываются и с эмодзи.
     size = 2_000
     for start in range(0, len(text), size):
-        keyboard = confirmation_keyboard(confirmation_id) if confirmation_id and start + size >= len(text) else None
-        await m.answer(text[start:start + size], reply_markup=keyboard)
+        await m.answer(
+            text[start:start + size], reply_markup=keyboard if start + size >= len(text) else None
+        )
 
 
 async def reply(m: Message, text: str, assistant: CoreClient, progress: ShowProgress) -> None:
     try:
         if m.chat.type == ChatType.PRIVATE and m.from_user is not None:
-            result, confirmation_id = await assistant.answer_for_user(
+            response = await assistant.answer_for_user(
                 text, m.from_user.id, m.chat.id, progress=progress
             )
-            await send_answer(m, result, confirmation_id)
+            await send_answer(m, response.text, keyboard=response_keyboard(response))
         else:
             await send_answer(m, await assistant.answer(text))
     except CoreActionError as exc:
@@ -142,6 +165,32 @@ async def reply(m: Message, text: str, assistant: CoreClient, progress: ShowProg
     except Exception:
         logger.exception("Ошибка при подготовке или отправке ответа")
         await m.answer("Не удалось отправить ответ. Попробуй ещё раз.")
+
+
+@dp.callback_query(ReplyChoice.filter())
+async def on_reply_choice(query: CallbackQuery, callback_data: ReplyChoice, assistant: CoreClient) -> None:
+    message = query.message
+    if not isinstance(message, Message) or message.chat.type != ChatType.PRIVATE:
+        await query.answer("Эти кнопки доступны в личном чате с ботом.", show_alert=True)
+        return
+    with suppress(TelegramBadRequest):
+        await query.answer()
+    async with temporary_progress(message, "Обрабатываю выбор") as progress:
+        try:
+            response = await assistant.choose_reply(
+                callback_data.id, callback_data.option, query.from_user.id, message.chat.id,
+                progress=progress,
+            )
+        except CoreActionError as exc:
+            await message.answer(str(exc))
+            return
+        except Exception:
+            logger.exception("Не удалось обработать вариант ответа")
+            await message.answer("Не удалось обработать выбор. Попробуй ответить сообщением.")
+            return
+        with suppress(TelegramAPIError):
+            await message.edit_reply_markup(reply_markup=None)
+        await send_answer(message, response.text, keyboard=response_keyboard(response))
 
 
 @dp.callback_query(CalendarConfirmation.filter())
@@ -470,10 +519,10 @@ async def on_photo(m: Message, assistant: CoreClient) -> None:
             if len(image) > MAX_IMAGE_SIZE:
                 await m.answer("Фото должно быть не больше 8 МБ.")
                 return
-            result, confirmation_id = await assistant.answer_photo(
+            response = await assistant.answer_photo(
                 image, m.caption or "", m.from_user.id, m.chat.id, progress=progress
             )
-            await send_answer(m, result, confirmation_id)
+            await send_answer(m, response.text, keyboard=response_keyboard(response))
         except CoreActionError as exc:
             await m.answer(str(exc))
         except Exception:
