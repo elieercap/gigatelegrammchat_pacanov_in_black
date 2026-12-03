@@ -164,15 +164,16 @@ class AssistantService:
     async def respond(
         self, text: str, *, lists: UserListTools, allow_calendar: bool,
         history: list[ChatCompletionMessageParam], memory: str = "", progress: Progress | None = None,
-        allow_mail: bool | None = None,
+        allow_mail: bool | None = None, personal_mail: UnreadMailTools | None = None,
     ) -> tuple[str, CalendarProposal | ReplyButtons | None]:
         return await self._tool_loop(
             text, lists=lists, allow_calendar=allow_calendar, history=history, memory=memory, progress=progress,
-            allow_mail=allow_calendar if allow_mail is None else allow_mail,
+            allow_mail=allow_calendar if allow_mail is None else allow_mail, personal_mail=personal_mail,
         )
 
     async def _tool_loop(
         self, text: str, *, lists: UserListTools | None, allow_calendar: bool, allow_mail: bool,
+        personal_mail: UnreadMailTools | None = None,
         history: list[ChatCompletionMessageParam] | None = None, memory: str = "",
         progress: Progress | None = None,
     ) -> tuple[str, CalendarProposal | ReplyButtons | None]:
@@ -186,9 +187,10 @@ class AssistantService:
                     descriptors.extend(("calendar", item) for item in await self._calendar.list_tools())
             except (MCPError, TimeoutError):
                 unavailable_calendar = True
-        if allow_mail and self._mail is not None:
+        mail = personal_mail or self._mail
+        if allow_mail and mail is not None:
             try:
-                descriptors.extend(("mail", item) for item in await self._mail.list_tools())
+                descriptors.extend(("mail", item) for item in await mail.list_tools())
             except MCPError:
                 pass
         if lists is not None:
@@ -233,7 +235,7 @@ class AssistantService:
             if calendar_prompt := getattr(self._calendar, "prompt", ""):
                 prompts.append(calendar_prompt)
         if any(owner == "mail" for owner in owners.values()):
-            prompts.append(getattr(self._mail, "prompt", ""))
+            prompts.append(getattr(mail, "prompt", ""))
         if unavailable_calendar:
             prompts.append(CALENDAR_UNAVAILABLE.strip())
         messages: list[ChatCompletionMessageParam] = [
@@ -298,7 +300,7 @@ class AssistantService:
                             try:
                                 async with asyncio.timeout_at(deadline):
                                     result = await self._read_tool(
-                                        self._mail, name, arguments, "Не удалось получить письма."
+                                        mail, name, arguments, "Не удалось получить письма."
                                     )
                             except TimeoutError:
                                 if changes:

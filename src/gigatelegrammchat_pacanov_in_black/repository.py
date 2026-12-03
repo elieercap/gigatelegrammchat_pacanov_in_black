@@ -74,6 +74,14 @@ class SQLiteRepository:
                 CREATE TABLE IF NOT EXISTS users (
                     id TEXT NOT NULL PRIMARY KEY
                 );
+                CREATE TABLE IF NOT EXISTS gmail_accounts (
+                    owner TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    payload BLOB NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS gmail_pending (
+                    owner TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    nonce TEXT UNIQUE NOT NULL, phase TEXT NOT NULL, payload BLOB NOT NULL, expires REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS sessions (
                     id TEXT NOT NULL PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE

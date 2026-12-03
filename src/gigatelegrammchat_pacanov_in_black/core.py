@@ -26,6 +26,8 @@ from .backends import BackendConfig, LLMBackend
 from .calendar_mcp import CalendarMCP
 from .conversation import ConversationService
 from .gmail import GMAIL_FIELDS, GmailMailTools
+from .gmail_link import GmailLink
+from fastapi.responses import PlainTextResponse
 from .google_calendar import GoogleCalendarTools
 from .mail_imap import ImapMailTools
 from .mail_tools import UnreadMailTools
@@ -151,9 +153,15 @@ class CoreRuntime:
             admin_ids = frozenset()
             logger.warning("Проверьте TELEGRAM_ADMIN_IDS. Администрирование в Telegram выключено.")
         assistant = AssistantService(LLMBackend(config, http_client=self.model_client), calendar, mail)
+        gmail_link = None
+        if values.get("GMAIL_OAUTH_REDIRECT_URI"):
+            try:
+                gmail_link = GmailLink(values, self.repository, self.model_client)
+            except (ValueError, KeyError):
+                logger.warning("Проверьте конфигурацию подключения Gmail из Telegram.")
         self.conversation = ConversationService(
             assistant, self.repository, owner_id, admin_ids=admin_ids, user_locks=self.user_locks,
-            demo_access=demo_access, alarms=self.alarm_store, gmail_owner_id=gmail_owner_id,
+            demo_access=demo_access, alarms=self.alarm_store, gmail_owner_id=gmail_owner_id, gmail_link=gmail_link,
         )
         bot_token = values.get("BOT_TOKEN", "").strip()
         self.notifier = TelegramNotifier(bot_token, self.model_client) if bot_token else None
@@ -180,7 +188,7 @@ class CoreRuntime:
                 logger.warning("Google-календари выключены. %s", exc)
         mail = None
         gmail_owner_id = None
-        if any(values.get(name) for name in GMAIL_FIELDS):
+        if values.get('GMAIL_OAUTH_REFRESH_TOKEN') or (not values.get('GMAIL_OAUTH_REDIRECT_URI') and any(values.get(name) for name in GMAIL_FIELDS)):
             try:
                 if assistant_owner_id is None:
                     raise ValueError("Для доступа к Gmail задайте ASSISTANT_OWNER_ID.")
@@ -268,6 +276,18 @@ def create_app(
         )
         response.headers["X-Content-Type-Options"] = "nosniff"
         return response
+
+    @app.get("/auth/google", response_class=PlainTextResponse)
+    async def gmail_callback(state: str = "", code: str = ""):
+        link = runtime.conversation.gmail_link if runtime.conversation else None
+        if not link:
+            return PlainTextResponse("Подключение Gmail выключено.", status_code=503)
+        try:
+            receipt = await link.callback(state, code)
+        except (ValueError, httpx.HTTPError):
+            return PlainTextResponse("Подключение не завершено. Повторите /gmail в личном чате.", status_code=400)
+        return PlainTextResponse(f"Вернитесь в свой личный чат с ботом и отправьте команду:\n/gmail {receipt}",
+                                 headers={"Referrer-Policy": "no-referrer"})
 
     @app.get("/healthz")
     async def health() -> dict[str, str]:

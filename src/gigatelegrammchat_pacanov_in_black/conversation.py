@@ -44,6 +44,7 @@ class ConversationService:
         user_locks: tuple[asyncio.Lock, ...] | None = None,
         demo_access: bool = False,
         gmail_owner_id: int | None = None,
+        gmail_link=None,
         alarms: AlarmStore | None = None,
     ):
         self.assistant = assistant
@@ -52,6 +53,7 @@ class ConversationService:
         self.owner_id = owner_id
         # Демо-режим для жюри: календари и почта демо-аккаунта доступны всем в личном чате.
         self.demo_access = demo_access
+        self.gmail_link = gmail_link
         self.gmail_owner_id = gmail_owner_id
         self.alarms = alarms
         self.admin_ids = admin_ids
@@ -133,6 +135,10 @@ class ConversationService:
         history = _recent_history(context.recent)
         allow_calendar = self.has_personal_access(user_id)
         mail_access = {} if self.gmail_owner_id is None else {"allow_mail": user_id == self.gmail_owner_id}
+        if self.gmail_link:
+            personal_mail = await asyncio.to_thread(self.gmail_link.mail_for, user_id)
+            if personal_mail:
+                mail_access = {"allow_mail": True, "personal_mail": personal_mail}
         result, proposal = await self.assistant.respond(
             text, lists=self.user_tools(user_id), allow_calendar=allow_calendar,
             history=history, memory=memory, progress=progress, **mail_access,

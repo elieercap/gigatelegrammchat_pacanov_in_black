@@ -380,11 +380,25 @@ async def cmd_list(m: Message, command: CommandObject, assistant: CoreClient) ->
     await show_list(m, assistant, kind)
 
 
-@dp.message(Command(*_QUICK_REQUESTS))
+@dp.message(Command("gmail", *_QUICK_REQUESTS))
 async def cmd_quick_request(m: Message, command: CommandObject, assistant: CoreClient) -> None:
     if m.chat.type != ChatType.PRIVATE or m.from_user is None:
         await m.answer("Эта команда доступна в личном чате с ботом.")
         return
+    if command.command in ("gmail", "mail"):
+        reconnect = command.command == "gmail"
+        try:
+            data = await assistant.gmail(m.from_user.id, m.chat.id, (command.args or "").strip() if reconnect else "", reconnect)
+        except (httpx.HTTPError, CoreActionError):
+            await m.answer("Ядро недоступно. Попробуйте позже.")
+            return
+        if url := data.get("url"):
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Подключить Gmail", url=url)]])
+            await m.answer(data["result"], reply_markup=keyboard)
+            return
+        if reconnect:
+            await m.answer(data["result"])
+            return
     async with temporary_progress(m, "Обрабатываю запрос") as progress:
         await reply(m, _QUICK_REQUESTS[command.command], assistant, progress)
 
@@ -425,7 +439,7 @@ async def cmd_help(m: Message) -> None:
     )
     if m.chat.type == ChatType.PRIVATE:
         text += "\n/today — события и дела на сегодня.\n/week — события на неделю."
-        text += "\n/mail — непрочитанные письма."
+        text += "\n/gmail — подключить личный Gmail.\n/mail — непрочитанные письма."
         text += "\n/alarms — мои будильники. Поставить: «Поставь будильник на 7:00» или «через 5 минут»."
         text += "\n/reminders — напоминания за 30 минут до событий календаря."
         text += "\n/todo — список задач.\n/todo add <название> — добавить задачу."
@@ -615,6 +629,7 @@ async def run_bot() -> None:
                      BotCommand(command="help", description="Помощь"),
                      BotCommand(command="today", description="План на сегодня"),
                      BotCommand(command="week", description="События на неделю"),
+                     BotCommand(command="gmail", description="Подключить Gmail"),
                      BotCommand(command="mail", description="Непрочитанные письма"),
                      BotCommand(command="alarms", description="Мои будильники"),
                      BotCommand(command="reminders", description="Напоминания о событиях"),

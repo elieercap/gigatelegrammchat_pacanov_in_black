@@ -132,6 +132,10 @@ class CoreClient:
         )
         return result
 
+    async def gmail(self, user_id: int, chat_id: int, receipt: str, reconnect: bool):
+        return await self._request_data({"action": "gmail", "user_id": user_id, "chat_id": chat_id,
+                                         "receipt": receipt, "reconnect": reconnect})
+
     async def settings(self, user_id: int, chat_id: int) -> tuple[str, bool, bool]:
         data = await self._request_data({"action": "settings", "user_id": user_id, "chat_id": chat_id})
         return data["result"], data.get("show_transcript", True), data.get("is_admin", False)

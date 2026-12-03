@@ -73,6 +73,12 @@ class ConfirmationRequest(UserRequest):
     confirmation_id: str = Field(pattern=r"^[A-Za-z0-9_-]{36}$")
 
 
+class GmailRequest(UserRequest):
+    action: Literal["gmail"]
+    receipt: str = Field(default="", max_length=128)
+    reconnect: bool = False
+
+
 class ResetContextRequest(UserRequest):
     action: Literal["reset_context"]
 
@@ -113,7 +119,7 @@ class ListRequest(UserRequest):
 Action = (
     AnswerRequest | PhotoRequest | TranscribeRequest | ConfirmationRequest | DeleteDataRequest
     | GetSettingsRequest | SetSettingsRequest | AdminStatusRequest | ListRequest | ReplyChoiceRequest
-    | ResetContextRequest
+    | ResetContextRequest | GmailRequest
 )
 AgentRequest = AnswerRequest | PhotoRequest | ReplyChoiceRequest
 AssistantRequest = TypeAdapter(Annotated[Action, Field(discriminator="action")])
@@ -176,6 +182,20 @@ async def perform_action(
                 return await service.choose_reply(
                     payload.choice_id, payload.option, payload.user_id, payload.chat_id, progress=progress
                 )
+            if isinstance(payload, GmailRequest):
+                if payload.user_id != payload.chat_id:
+                    raise TelegramAccessDenied("Откройте личный чат с ботом.")
+                link = service.gmail_link
+                if link is None:
+                    return {"result": "Подключение из Telegram ещё не настроено.", "enabled": False}
+                if payload.receipt:
+                    ok = await asyncio.to_thread(link.confirm, payload.user_id, payload.receipt)
+                    return {"result": "Gmail подключён. Отправьте /mail." if ok else "Код недействителен. Повторите /gmail."}
+                if not payload.reconnect and (payload.user_id == service.gmail_owner_id or
+                                               await asyncio.to_thread(link.mail_for, payload.user_id)):
+                    return {"result": "", "connected": True}
+                url = await asyncio.to_thread(link.begin, payload.user_id)
+                return {"result": "Откройте Google для подключения своей почты.", "url": url}
             if isinstance(payload, ConfirmationRequest):
                 result = await service.resolve(
                     payload.action, payload.confirmation_id, payload.user_id, payload.chat_id
