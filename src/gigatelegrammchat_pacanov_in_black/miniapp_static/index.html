@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Мой день</title>
+  <link rel="stylesheet" href="/app/app.css">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="/app/app.js" defer></script>
+</head>
+<body>
+  <main class="app" aria-busy="true">
+    <header class="top">
+      <div>
+        <h1>Мой день</h1>
+        <p class="subtitle" id="subtitle">Загружаю…</p>
+      </div>
+      <button class="icon-button" id="refresh" type="button" aria-label="Обновить">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </header>
+
+    <nav class="segments" role="tablist" aria-label="Период">
+      <button type="button" role="tab" data-period="today" aria-selected="true">Сегодня</button>
+      <button type="button" role="tab" data-period="tomorrow" aria-selected="false">Завтра</button>
+      <button type="button" role="tab" data-period="week" aria-selected="false">Неделя</button>
+    </nav>
+
+    <section class="card" aria-labelledby="events-title">
+      <h2 id="events-title">События</h2>
+      <ul class="rows" id="events"></ul>
+    </section>
+
+    <section class="card" aria-labelledby="alarms-title">
+      <h2 id="alarms-title">Будильники</h2>
+      <ul class="rows" id="alarms"></ul>
+    </section>
+
+    <section class="card" aria-labelledby="todo-title">
+      <h2 id="todo-title">Дела <span class="count" id="todo-count"></span></h2>
+      <ul class="rows" id="todo"></ul>
+      <form class="add" data-kind="todo">
+        <input name="title" maxlength="200" placeholder="Новая задача" autocomplete="off" enterkeyhint="done">
+        <button type="submit" aria-label="Добавить задачу">+</button>
+      </form>
+    </section>
+
+    <section class="card" aria-labelledby="shopping-title">
+      <h2 id="shopping-title">Покупки <span class="count" id="shopping-count"></span></h2>
+      <ul class="rows" id="shopping"></ul>
+      <form class="add" data-kind="shopping">
+        <input name="title" maxlength="200" placeholder="Что купить" autocomplete="off" enterkeyhint="done">
+        <button type="submit" aria-label="Добавить покупку">+</button>
+      </form>
+    </section>
+
+    <p class="hint">Создать или перенести событие и поставить будильник можно сообщением боту: «Поставь будильник на 7:00».</p>
+  </main>
+  <div class="toast" id="toast" role="status" hidden></div>
+</body>
+</html>

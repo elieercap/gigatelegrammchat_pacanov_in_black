@@ -16,7 +16,8 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import (
     BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats,
-    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message,
+    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonDefault, MenuButtonWebApp,
+    Message, WebAppInfo,
 )
 from aiogram.utils.token import TokenValidationError
 import httpx
@@ -98,12 +99,23 @@ def menu_button(label: str, action: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(text=label, callback_data=MenuAction(action=action).pack())
 
 
+# Адрес мини-приложения «Мой день» (HTTPS). Ядро передаёт его воркеру из настройки WEBAPP_URL.
+WEBAPP_URL = os.environ.get("WEBAPP_URL", "")
+
+
+def webapp_button() -> InlineKeyboardButton:
+    return InlineKeyboardButton(text="📱 Открыть «Мой день»", web_app=WebAppInfo(url=WEBAPP_URL))
+
+
 def home_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
+    rows = [
         [menu_button("📅 Сегодня", "today"), menu_button("Неделя", "week")],
         [menu_button("✉️ Почта", "mail"), menu_button("⏰ Будильники", "alarms")],
         [menu_button("✅ Дела", "todo"), menu_button("🛒 Покупки", "shopping")],
-    ])
+    ]
+    if WEBAPP_URL:
+        rows.insert(0, [webapp_button()])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def mail_keyboard(limit: int) -> InlineKeyboardMarkup:
@@ -502,6 +514,20 @@ async def cmd_start(m: Message, assistant: CoreClient) -> None:
     )
 
 
+@dp.message(Command("app"))
+async def cmd_app(m: Message) -> None:
+    if m.chat.type != ChatType.PRIVATE:
+        await m.answer("Мини-приложение открывается в личном чате с ботом.")
+        return
+    if not WEBAPP_URL:
+        await m.answer("Мини-приложение пока не подключено.")
+        return
+    await m.answer(
+        "События, дела, покупки и будильники на одном экране.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[webapp_button()]]),
+    )
+
+
 @dp.message(Command("menu"))
 async def cmd_menu(m: Message) -> None:
     if m.chat.type != ChatType.PRIVATE:
@@ -708,6 +734,7 @@ async def run_bot() -> None:
             try:
                 await bot.set_my_commands(
                     [BotCommand(command="start", description="Начать"),
+                     *([BotCommand(command="app", description="Мой день — мини-приложение")] if WEBAPP_URL else []),
                      BotCommand(command="menu", description="Открыть меню"),
                      BotCommand(command="help", description="Помощь"),
                      BotCommand(command="today", description="План на сегодня"),
@@ -733,6 +760,13 @@ async def run_bot() -> None:
                 )
             except TelegramAPIError:
                 logger.warning("Не удалось зарегистрировать меню Telegram-команд, продолжаем запуск")
+            try:
+                await bot.set_chat_menu_button(menu_button=(
+                    MenuButtonWebApp(text="Мой день", web_app=WebAppInfo(url=WEBAPP_URL))
+                    if WEBAPP_URL else MenuButtonDefault()
+                ))
+            except TelegramAPIError:
+                logger.warning("Не удалось настроить кнопку мини-приложения, продолжаем запуск")
             await dp.start_polling(bot, assistant=assistant, tasks_shutdown_timeout=3)
         except Exception:
             logger.exception("Процесс Telegram-бота завершился с ошибкой")

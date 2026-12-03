@@ -1,0 +1,36 @@
+# Caddy на VPS: HTTPS для мини-приложения «Мой день».
+#
+# Наружу открыты только пути мини-приложения (/app и /api/webapp/*). Админка и API
+# Telegram-воркера остаются доступны лишь на 127.0.0.1. Заголовок Host заменяется
+# на 127.0.0.1, потому что ядро принимает запросы только с этим адресом.
+#
+# Адрес вида 1-2-3-4.sslip.io сам указывает на IP 1.2.3.4, поэтому отдельный домен
+# не нужен: Caddy получит сертификат Let's Encrypt (или ZeroSSL) автоматически.
+# Замените IP-СЕРВЕРА на IP через дефисы, например 203-0-113-10.
+#
+# Порты совпадают с переменной SITE_PORT окружений GitHub:
+#   production → 8765, development → 8766.
+
+IP-СЕРВЕРА.sslip.io {
+	@miniapp path /app /app/* /api/webapp/*
+	handle @miniapp {
+		reverse_proxy 127.0.0.1:8765 {
+			header_up Host 127.0.0.1
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+
+dev.IP-СЕРВЕРА.sslip.io {
+	@miniapp path /app /app/* /api/webapp/*
+	handle @miniapp {
+		reverse_proxy 127.0.0.1:8766 {
+			header_up Host 127.0.0.1
+		}
+	}
+	handle {
+		respond 404
+	}
+}
