@@ -1,4 +1,4 @@
-"""Сессии Telegram и подтверждение операций календаря."""
+"""Сессии, настройки и права пользователей Telegram."""
 
 import asyncio
 import logging
@@ -14,6 +14,10 @@ CONFIRMATION_TTL = 600
 logger = logging.getLogger(__name__)
 
 
+class TelegramAccessDenied(Exception):
+    """Действие недоступно пользователю в этом чате."""
+
+
 class ConversationService:
     def __init__(
         self,
@@ -21,11 +25,13 @@ class ConversationService:
         repository: SQLiteRepository,
         owner_id: int | None = None,
         *,
+        admin_ids: frozenset[int] = frozenset(),
         user_locks: tuple[asyncio.Lock, ...] | None = None,
     ):
         self.assistant = assistant
         self.repository = repository
         self.owner_id = owner_id
+        self.admin_ids = admin_ids
         self.user_locks = user_locks or tuple(asyncio.Lock() for _ in range(64))
         self.confirmation_prefix = secrets.token_urlsafe(9)
 
@@ -61,6 +67,39 @@ class ConversationService:
 
     async def transcribe(self, audio: bytes) -> str:
         return await self.assistant.transcribe(audio)
+
+    async def user_settings(
+        self, user_id: int, chat_id: int, show_transcript: bool | None = None
+    ) -> dict[str, str | bool]:
+        if user_id != chat_id:
+            raise TelegramAccessDenied("Настройки доступны в личном чате с ботом.")
+        async with self.lock_for(user_id):
+            if show_transcript is None:
+                show_transcript = await asyncio.to_thread(self.repository.show_transcript, user_id)
+                result = "Настройки пользователя"
+            else:
+                await asyncio.to_thread(self.repository.set_show_transcript, user_id, show_transcript)
+                result = "Настройки сохранены."
+        return {
+            "result": result,
+            "show_transcript": show_transcript,
+            "is_admin": user_id in self.admin_ids,
+        }
+
+    async def admin_status(self, user_id: int, chat_id: int) -> str:
+        if user_id != chat_id or user_id not in self.admin_ids:
+            raise TelegramAccessDenied("Доступ к администрированию ограничен.")
+        status = await asyncio.to_thread(self.repository.status, time())
+        return (
+            "Администрирование\n"
+            "База данных доступна.\n"
+            f"Пользователи: {status['users']}\n"
+            f"Сессии: {status['sessions']}\n"
+            f"Сообщения: {status['messages']}\n"
+            f"Ожидающие подтверждения: {status['pending_confirmations']}\n"
+            f"Покупки: {status['shopping_items']}\n"
+            f"Дела: {status['todo_items']}"
+        )
 
     async def resolve(
         self, action: str, confirmation_id: str, user_id: int, chat_id: int
@@ -100,4 +139,4 @@ class ConversationService:
             return "Удалить данные можно в личном чате с ботом."
         async with self.lock_for(user_id):
             await asyncio.to_thread(self.repository.delete_user, user_id)
-        return "Твои сессии, история, списки и ожидающие подтверждения удалены."
+        return "Твои настройки, сессии, история, списки и ожидающие подтверждения удалены."

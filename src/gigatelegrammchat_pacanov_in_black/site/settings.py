@@ -1,6 +1,7 @@
 """Чтение и обновление параметров бота в .env."""
 
 import os
+import re
 import shutil
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -13,7 +14,8 @@ SECRETS = ("BOT_TOKEN", *PROVIDER_KEYS.values())
 MODELS = ("OPENROUTER_MODEL", "OPENROUTER_TRANSCRIPTION_MODEL", "GIGACHAT_MODEL")
 FIELDS = (*SECRETS, "LLM_PROVIDER", *MODELS)
 CALENDAR_FIELDS = ("CALENDAR_MCP_URL", "CALENDAR_MCP_OWNER_ID", "CALENDAR_MCP_TOKEN")
-READ_FIELDS = (*FIELDS, "MODEL", *CALENDAR_FIELDS)
+TELEGRAM_ADMIN_IDS = "TELEGRAM_ADMIN_IDS"
+READ_FIELDS = (*FIELDS, "MODEL", *CALENDAR_FIELDS, TELEGRAM_ADMIN_IDS)
 
 
 class SettingsError(ValueError):
@@ -26,6 +28,15 @@ def read_settings(path: Path) -> dict[str, str]:
         name: (value if (value := values.get(name)) is not None else os.getenv(name, "")).strip()
         for name in READ_FIELDS
     }
+
+
+def parse_telegram_admin_ids(value: str) -> frozenset[int]:
+    if not value.strip():
+        return frozenset()
+    ids = [part.strip() for part in value.split(",")]
+    if any(not re.fullmatch(r"[1-9][0-9]{0,15}", item) for item in ids):
+        raise ValueError("Укажите положительные Telegram ID через запятую.")
+    return frozenset(map(int, ids))
 
 
 def validate_settings(values: dict[str, str]) -> None:
@@ -77,7 +88,7 @@ def apply_settings(path: Path, updates: dict[str, str]) -> dict[str, str]:
 
 def bot_environment(token: str, core_url: str, core_token: str) -> dict[str, str]:
     env = os.environ.copy()
-    for name in (*SECRETS, *CALENDAR_FIELDS, "SITE_ADMIN_PASSWORD", "DATA_DB_PATH"):
+    for name in (*SECRETS, *CALENDAR_FIELDS, TELEGRAM_ADMIN_IDS, "SITE_ADMIN_PASSWORD", "DATA_DB_PATH"):
         env.pop(name, None)
     env.update(
         BOT_TOKEN=token,

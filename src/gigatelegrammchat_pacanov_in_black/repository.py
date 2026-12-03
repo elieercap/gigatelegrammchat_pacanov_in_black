@@ -82,6 +82,10 @@ class SQLiteRepository:
                     title BLOB NOT NULL,
                     done INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1))
                 );
+                CREATE TABLE IF NOT EXISTS user_preferences (
+                    user_id TEXT NOT NULL PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    payload BLOB NOT NULL
+                );
             """)
             connection.execute(
                 "INSERT OR IGNORE INTO assistant_metadata (name, value) VALUES ('key_check', ?)",
@@ -163,6 +167,28 @@ class SQLiteRepository:
                 (self._chat_scope(user_id, chat_id), limit),
             ).fetchall()
         return [self._decrypt(payload) for (payload,) in reversed(rows)]
+
+    def show_transcript(self, user_id: int) -> bool:
+        """Return whether the user wants transcript text; new users default to enabled."""
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT payload FROM user_preferences WHERE user_id = ?",
+                (self._user_scope(user_id),),
+            ).fetchone()
+        if row is None:
+            return True
+        return bool(self._decrypt(row[0])["show_transcript"])
+
+    def set_show_transcript(self, user_id: int, show: bool) -> None:
+        owner = self._user_scope(user_id)
+        payload = self._encrypt({"show_transcript": bool(show)})
+        with self._connection() as connection:
+            connection.execute("INSERT OR IGNORE INTO users (id) VALUES (?)", (owner,))
+            connection.execute(
+                """INSERT INTO user_preferences (user_id, payload) VALUES (?, ?)
+                   ON CONFLICT(user_id) DO UPDATE SET payload = excluded.payload""",
+                (owner, payload),
+            )
 
     def delete_user(self, user_id: int) -> None:
         with self._connection() as connection:

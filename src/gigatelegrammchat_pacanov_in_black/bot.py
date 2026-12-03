@@ -7,11 +7,15 @@ from contextlib import aclosing, suppress
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.filters.callback_data import CallbackData
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats,
+    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message,
+)
 from aiogram.utils.token import TokenValidationError
+import httpx
 
 from .core_client import CalendarDecision, CoreClient
 
@@ -22,6 +26,10 @@ logger = logging.getLogger("harness.telegram")
 class CalendarConfirmation(CallbackData, prefix="cal"):
     action: CalendarDecision
     confirmation_id: str
+
+
+class TranscriptSetting(CallbackData, prefix="setting"):
+    show: bool
 
 
 def confirmation_keyboard(confirmation_id: str) -> InlineKeyboardMarkup:
@@ -77,17 +85,115 @@ async def on_calendar_confirmation(
     await message.answer(result)
 
 
+def settings_keyboard(show_transcript: bool, is_admin: bool) -> InlineKeyboardMarkup:
+    toggle = not show_transcript
+    label = "Выключить расшифровку" if show_transcript else "Включить расшифровку"
+    rows = [[InlineKeyboardButton(
+        text=label, callback_data=TranscriptSetting(show=toggle).pack()
+    )]]
+    if is_admin:
+        rows.append([InlineKeyboardButton(text="Администрирование", callback_data="settings:admin")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.callback_query(TranscriptSetting.filter())
+async def on_transcript_setting(
+    query: CallbackQuery, callback_data: TranscriptSetting, assistant: CoreClient
+) -> None:
+    message = query.message
+    if not isinstance(message, Message) or message.chat.type != ChatType.PRIVATE:
+        await query.answer("Настройки доступны в личном чате с ботом.", show_alert=True)
+        return
+    await query.answer()
+    try:
+        result, show_transcript, is_admin = await assistant.set_settings(
+            query.from_user.id, message.chat.id, callback_data.show
+        )
+    except Exception:
+        logger.exception("Не удалось обновить настройки пользователя")
+        await message.answer("Не удалось сохранить настройку. Попробуй ещё раз.")
+        return
+    text = (
+        f"{result}\n\nРасшифровка голосовых: {'включена' if show_transcript else 'выключена'}.\n"
+        f"Статус доступа: {'администратор' if is_admin else 'пользователь'}."
+    )
+    with suppress(TelegramBadRequest):
+        await message.edit_text(text, reply_markup=settings_keyboard(show_transcript, is_admin))
+
+
+@dp.callback_query(F.data == "settings:admin")
+async def on_settings_admin(query: CallbackQuery, assistant: CoreClient) -> None:
+    message = query.message
+    if not isinstance(message, Message) or message.chat.type != ChatType.PRIVATE:
+        await query.answer("Администрирование доступно в личном чате с ботом.", show_alert=True)
+        return
+    await query.answer()
+    await show_admin_status(message, query.from_user.id, assistant)
+
+
+async def show_admin_status(m: Message, user_id: int, assistant: CoreClient) -> None:
+    try:
+        result = await assistant.admin_status(user_id, m.chat.id)
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code == 403:
+            await m.answer("Эта команда доступна администратору бота.")
+            return
+        logger.exception("Не удалось проверить статус администратора")
+        await m.answer("Не удалось проверить доступ. Попробуй ещё раз.")
+        return
+    except Exception:
+        logger.exception("Не удалось проверить статус администратора")
+        await m.answer("Не удалось проверить доступ. Попробуй ещё раз.")
+        return
+    await m.answer(result)
+
+
 @dp.message(CommandStart())
 async def cmd_start(m: Message) -> None:
-    await m.answer("Привет! Я твой ассистент. Напиши сообщение или отправь голосовое.")
+    await m.answer("Привет! Я твой ассистент. Напиши сообщение или отправь голосовое. Список команд покажет /help.")
 
 
 @dp.message(Command("help"))
 async def cmd_help(m: Message) -> None:
-    await m.answer(
-        "Отправь текст или голосовое сообщение. На голосовое я пришлю расшифровку и ответ.\n"
-        "/delete_data — удалить сохранённые ботом данные."
+    text = "Отправь текст или голосовое сообщение. Я отвечу текстом.\n\n"
+    text += "/start — начать разговор.\n/help — помощь.\n/myid — показать твой Telegram ID."
+    if m.chat.type == ChatType.PRIVATE:
+        text += "\n/settings — личные настройки.\n/delete_data — удалить сохранённые ботом данные."
+    await m.answer(text)
+
+
+@dp.message(Command("settings"))
+async def cmd_settings(m: Message, assistant: CoreClient) -> None:
+    if m.chat.type != ChatType.PRIVATE or m.from_user is None:
+        await m.answer("Настройки доступны в личном чате с ботом.")
+        return
+    try:
+        result, show_transcript, is_admin = await assistant.settings(m.from_user.id, m.chat.id)
+    except Exception:
+        logger.exception("Не удалось получить настройки пользователя")
+        await m.answer("Не удалось загрузить настройки. Попробуй ещё раз.")
+        return
+    text = (
+        f"{result}\n\nРасшифровка голосовых: {'включена' if show_transcript else 'выключена'}.\n"
+        f"Статус доступа: {'администратор' if is_admin else 'пользователь'}."
     )
+    await m.answer(text, reply_markup=settings_keyboard(show_transcript, is_admin))
+
+
+@dp.message(Command("myid"))
+async def cmd_myid(m: Message) -> None:
+    if m.from_user is None:
+        await m.answer("Не удалось определить Telegram ID отправителя.")
+        return
+    await m.answer(f"Твой Telegram ID: {m.from_user.id}")
+
+
+@dp.message(Command("admin"))
+async def cmd_admin(m: Message, assistant: CoreClient) -> None:
+    if m.chat.type != ChatType.PRIVATE or m.from_user is None:
+        await m.answer("Администрирование доступно только в личном чате с ботом.")
+        return
+    await show_admin_status(m, m.from_user.id, assistant)
 
 
 @dp.message(Command("delete_data"))
@@ -99,6 +205,7 @@ async def cmd_delete_data(m: Message, command: CommandObject, assistant: CoreCli
         await m.answer(
             "Эта команда удалит всю сохранённую ботом историю чатов и сессий, "
             "твои списки и ожидающие подтверждения изменения. "
+            "Твои настройки бота будут удалены вместе с остальными данными. "
             "Для удаления отправь /delete_data confirm."
         )
         return
@@ -127,12 +234,22 @@ async def on_voice(m: Message, assistant: CoreClient) -> None:
     if not transcript:
         await m.answer("В голосовом сообщении не удалось разобрать речь.")
         return
-    await m.answer(f"🎤 Распознал: {transcript}")
+    show_transcript = m.chat.type != ChatType.PRIVATE
+    if m.chat.type == ChatType.PRIVATE and m.from_user is not None:
+        try:
+            _, show_transcript, _ = await assistant.settings(m.from_user.id, m.chat.id)
+        except Exception:
+            logger.exception("Не удалось получить настройку расшифровки")
+    if show_transcript:
+        await m.answer(f"🎤 Распознал: {transcript}")
     await reply(m, transcript, assistant)
 
 
 @dp.message(F.text)
 async def on_text(m: Message, assistant: CoreClient) -> None:
+    if m.text.startswith("/"):
+        await cmd_help(m)
+        return
     await reply(m, m.text, assistant)
 
 
@@ -165,6 +282,23 @@ async def run_bot() -> None:
     async with aclosing(CoreClient(core_url, core_token)) as assistant:
         watcher = asyncio.create_task(watch_parent(parent_pid)) if os.name == "posix" else None
         try:
+            try:
+                await bot.set_my_commands(
+                    [BotCommand(command="start", description="Начать"),
+                     BotCommand(command="help", description="Помощь"),
+                     BotCommand(command="settings", description="Настройки"),
+                     BotCommand(command="myid", description="Мой Telegram ID"),
+                     BotCommand(command="delete_data", description="Удалить мои данные")],
+                    scope=BotCommandScopeAllPrivateChats(),
+                )
+                await bot.set_my_commands(
+                    [BotCommand(command="start", description="Начать"),
+                     BotCommand(command="help", description="Помощь"),
+                     BotCommand(command="myid", description="Мой Telegram ID")],
+                    scope=BotCommandScopeAllGroupChats(),
+                )
+            except TelegramAPIError:
+                logger.warning("Не удалось зарегистрировать меню Telegram-команд, продолжаем запуск")
             await dp.start_polling(bot, assistant=assistant, tasks_shutdown_timeout=3)
         except Exception:
             logger.exception("Процесс Telegram-бота завершился с ошибкой")

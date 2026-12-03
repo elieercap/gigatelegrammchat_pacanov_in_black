@@ -31,9 +31,11 @@ from .site.process import BotProcess
 from .site.settings import (
     MODELS,
     SECRETS,
+    TELEGRAM_ADMIN_IDS,
     SettingsError,
     apply_settings,
     bot_environment,
+    parse_telegram_admin_ids,
     read_settings,
     validate_settings,
 )
@@ -100,9 +102,14 @@ class CoreRuntime:
                 owner_id = configured_owner
             except ValueError:
                 logger.warning("Календарь выключен. Проверьте CALENDAR_MCP_URL и CALENDAR_MCP_OWNER_ID.")
+        try:
+            admin_ids = parse_telegram_admin_ids(values.get(TELEGRAM_ADMIN_IDS, ""))
+        except ValueError:
+            admin_ids = frozenset()
+            logger.warning("Проверьте TELEGRAM_ADMIN_IDS. Администрирование в Telegram выключено.")
         assistant = AssistantService(LLMBackend(config, http_client=self.model_client), calendar)
         self.conversation = ConversationService(
-            assistant, self.repository, owner_id, user_locks=self.user_locks
+            assistant, self.repository, owner_id, admin_ids=admin_ids, user_locks=self.user_locks
         )
         logger.info("Провайдер модели настроен (%s).", config.provider)
 

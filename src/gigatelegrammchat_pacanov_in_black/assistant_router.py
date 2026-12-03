@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException, Request
 from openai import APIError, APITimeoutError
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
-from .conversation import ConversationService
+from .conversation import ConversationService, TelegramAccessDenied
 
 logger = logging.getLogger(__name__)
 ASSISTANT_PATH = "/api/assistant"
@@ -56,8 +56,22 @@ class DeleteDataRequest(UserRequest):
     action: Literal["delete_data"]
 
 
+class GetSettingsRequest(UserRequest):
+    action: Literal["settings"]
+
+
+class SetSettingsRequest(UserRequest):
+    action: Literal["set_settings"]
+    show_transcript: bool = Field(strict=True)
+
+
+class AdminStatusRequest(UserRequest):
+    action: Literal["admin_status"]
+
+
 AssistantRequest = TypeAdapter(Annotated[
-    AnswerRequest | TranscribeRequest | ConfirmationRequest | DeleteDataRequest,
+    AnswerRequest | TranscribeRequest | ConfirmationRequest | DeleteDataRequest
+    | GetSettingsRequest | SetSettingsRequest | AdminStatusRequest,
     Field(discriminator="action"),
 ])
 
@@ -92,7 +106,7 @@ def create_assistant_router(
     expected_token = f"Bearer {token}".encode()
 
     @router.post(ASSISTANT_PATH)
-    async def assistant_action(request: Request) -> dict[str, str]:
+    async def assistant_action(request: Request) -> dict[str, str | bool]:
         authorization = request.headers.get("Authorization", "").encode()
         if not secrets.compare_digest(authorization, expected_token):
             raise HTTPException(401, "Требуется доступ к ядру.", headers={"WWW-Authenticate": "Bearer"})
@@ -111,8 +125,15 @@ def create_assistant_router(
                     )
                 elif isinstance(payload, DeleteDataRequest):
                     result = await service.delete_data(payload.user_id, payload.chat_id)
+                elif isinstance(payload, (GetSettingsRequest, SetSettingsRequest)):
+                    show_transcript = payload.show_transcript if isinstance(payload, SetSettingsRequest) else None
+                    return await service.user_settings(payload.user_id, payload.chat_id, show_transcript)
+                elif isinstance(payload, AdminStatusRequest):
+                    result = await service.admin_status(payload.user_id, payload.chat_id)
                 else:
                     result = await service.transcribe(decode_audio(payload.audio))
+        except TelegramAccessDenied as exc:
+            raise HTTPException(403, str(exc)) from None
         except (APITimeoutError, TimeoutError):
             logger.warning("Ассистент не ответил вовремя.")
             raise HTTPException(504, "Ассистент не ответил вовремя.") from None
