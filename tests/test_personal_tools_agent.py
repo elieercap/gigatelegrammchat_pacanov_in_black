@@ -17,6 +17,7 @@ from gigatelegrammchat_pacanov_in_black.conversation import ConversationService
 from gigatelegrammchat_pacanov_in_black.core import CoreRuntime
 from gigatelegrammchat_pacanov_in_black.google_calendar import GoogleCalendarTools
 from gigatelegrammchat_pacanov_in_black.mail_imap import ImapMailTools
+from gigatelegrammchat_pacanov_in_black.yandex_calendar import YandexCalendarTools
 from test_google_calendar import ACCOUNT, FAMILY_ID, NOW, WORK_ID, FakeGoogle, timed
 from test_mail_imap import SECRET_TAIL, FakeIMAP
 
@@ -206,6 +207,23 @@ class PersonalToolsAgentTests(IsolatedAsyncioTestCase):
             self.runtime.configure_assistant({**values, "ASSISTANT_DEMO_ACCESS": "", "MAIL_IMAP_PASSWORD": ""})
         self.assertIsNone(self.runtime.conversation.assistant._mail)
         self.assertTrue(any("никому не доступны" in line for line in logs.output))
+
+    async def test_core_settings_enable_yandex_calendar(self) -> None:
+        values = {
+            "LLM_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "test-key", "ASSISTANT_OWNER_ID": str(OWNER),
+            "YANDEX_CALDAV_USER": "demo@yandex.ru", "YANDEX_CALDAV_PASSWORD": "app-password",
+        }
+        self.runtime.model_client = await self.enterAsyncContext(httpx.AsyncClient())
+        self.runtime.configure_assistant(values)
+        calendar = self.runtime.conversation.assistant._calendar
+        self.assertIsInstance(calendar, YandexCalendarTools)
+        self.assertEqual(calendar.calendars, {"work": "Работа", "family": "Семья"})
+        self.assertTrue(hasattr(self.runtime.scheduler_context().calendar, "upcoming"))
+
+        with self.assertLogs("gigatelegrammchat_pacanov_in_black.core", level="WARNING") as logs:
+            self.runtime.configure_assistant({**values, "YANDEX_CALDAV_PASSWORD": ""})
+        self.assertIsNone(self.runtime.conversation.assistant._calendar)
+        self.assertTrue(any("Яндекс Календарь выключен" in line for line in logs.output))
 
     async def test_alarm_via_agent_and_reminder_tool_access(self) -> None:
         seen = {}
