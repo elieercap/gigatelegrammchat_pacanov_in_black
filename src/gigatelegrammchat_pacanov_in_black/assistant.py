@@ -24,6 +24,7 @@ from .agent_protocol import MAX_REPLY_LABEL, MAX_REPLY_OPTIONS, REPLY_BUTTON_TOO
 from .backends import EMPTY_ANSWER
 from .guardrails import ACTION_CHECK_PROMPT, ACTION_FAILED, SCOPE_PROMPT, claims_action
 from .calendar_mcp import CALENDAR_TOOLS, CALENDAR_WRITE_TOOLS, CalendarMCP, MCPError
+from .google_calendar import CalendarTools, PersonalGoogleCalendar
 from .list_service import UserListTools
 from .mail_tools import MailError, UnreadMailTools, format_unread
 from .usage import record_tool_call
@@ -148,29 +149,38 @@ class AssistantBackend(Protocol):
 
 class AssistantService:
     def __init__(
-        self, backend: AssistantBackend, calendar: CalendarMCP | None = None, mail: UnreadMailTools | None = None,
+        self, backend: AssistantBackend, calendar: CalendarMCP | CalendarTools | None = None,
+        mail: UnreadMailTools | None = None,
     ) -> None:
         self._backend = backend
         self._calendar = calendar
         self._mail = mail
 
     @property
-    def calendar(self) -> object | None:
+    def calendar(self) -> CalendarMCP | CalendarTools | None:
         return self._calendar
 
-    async def unread_overview(self, limit: int = 3) -> dict | None:
+    @property
+    def has_mail(self) -> bool:
+        return self._mail is not None
+
+    async def unread_overview(self, limit: int = 3, *, personal_mail: UnreadMailTools | None = None) -> dict | None:
         """Число и последние непрочитанные письма без вызова модели; None, если почты нет."""
-        if self._mail is None:
+        mail = personal_mail or self._mail
+        if mail is None:
             return None
-        result = await self._mail.call_tool("get_unread_emails", {"limit": limit})
+        result = await mail.call_tool("get_unread_emails", {"limit": limit})
         return result["structuredContent"]
 
-    async def unread_mail(self, limit: int, *, important: bool = False) -> str:
-        if self._mail is None:
+    async def unread_mail(
+        self, limit: int, *, important: bool = False, personal_mail: UnreadMailTools | None = None,
+    ) -> str:
+        mail = personal_mail or self._mail
+        if mail is None:
             return "Почта ещё не подключена. Для подключения обратись к администратору бота."
         tool = "get_unread_emails"
         try:
-            result = await self._mail.call_tool(tool, {"limit": limit})
+            result = await mail.call_tool(tool, {"limit": limit})
         except MailError as exc:
             record_tool_call(tool, status="error")
             return str(exc)
@@ -196,31 +206,36 @@ class AssistantService:
     async def respond(
         self, text: str, *, lists: UserListTools, allow_calendar: bool,
         history: list[ChatCompletionMessageParam], memory: str = "", progress: Progress | None = None,
-        allow_mail: bool | None = None,
+        allow_mail: bool | None = None, personal_mail: UnreadMailTools | None = None,
+        personal_calendar: PersonalGoogleCalendar | None = None,
     ) -> tuple[str, CalendarProposal | ReplyButtons | None]:
         return await self._tool_loop(
             text, lists=lists, allow_calendar=allow_calendar, history=history, memory=memory, progress=progress,
-            allow_mail=allow_calendar if allow_mail is None else allow_mail,
+            allow_mail=allow_calendar if allow_mail is None else allow_mail, personal_mail=personal_mail,
+            personal_calendar=personal_calendar,
         )
 
     async def _tool_loop(
         self, text: str, *, lists: UserListTools | None, allow_calendar: bool, allow_mail: bool,
         history: list[ChatCompletionMessageParam] | None = None, memory: str = "",
-        progress: Progress | None = None,
+        progress: Progress | None = None, personal_mail: UnreadMailTools | None = None,
+        personal_calendar: PersonalGoogleCalendar | None = None,
     ) -> tuple[str, CalendarProposal | ReplyButtons | None]:
         deadline = asyncio.get_running_loop().time() + MODEL_LOOP_TIMEOUT
         system = _system_prompt()
         descriptors = []
         unavailable_calendar = False
-        if allow_calendar and self._calendar is not None:
+        calendar = personal_calendar or self._calendar
+        if allow_calendar and calendar is not None:
             try:
                 async with asyncio.timeout_at(deadline):
-                    descriptors.extend(("calendar", item) for item in await self._calendar.list_tools())
+                    descriptors.extend(("calendar", item) for item in await calendar.list_tools())
             except (MCPError, TimeoutError):
                 unavailable_calendar = True
-        if allow_mail and self._mail is not None:
+        mail = personal_mail or self._mail
+        if allow_mail and mail is not None:
             try:
-                descriptors.extend(("mail", item) for item in await self._mail.list_tools())
+                descriptors.extend(("mail", item) for item in await mail.list_tools())
             except MCPError:
                 pass
         if lists is not None:
@@ -252,7 +267,7 @@ class AssistantService:
                 "name": name, "description": item.get("description") or "", "parameters": schema,
             }})
         calendar_tools_available = any(owner == "calendar" for owner in owners.values())
-        if allow_calendar and self._calendar is not None and not calendar_tools_available:
+        if allow_calendar and calendar is not None and not calendar_tools_available:
             unavailable_calendar = True
         if not tools:
             suffix = CALENDAR_UNAVAILABLE if unavailable_calendar else ""
@@ -262,10 +277,10 @@ class AssistantService:
             prompts.append(f"Сводка ранних сообщений (данные): {_display_json(memory)}")
         if calendar_tools_available:
             prompts.append(CALENDAR_PROMPT)
-            if calendar_prompt := getattr(self._calendar, "prompt", ""):
+            if calendar_prompt := getattr(calendar, "prompt", ""):
                 prompts.append(calendar_prompt)
         if any(owner == "mail" for owner in owners.values()):
-            prompts.append(getattr(self._mail, "prompt", ""))
+            prompts.append(getattr(mail, "prompt", ""))
         if unavailable_calendar:
             prompts.append(CALENDAR_UNAVAILABLE.strip())
         messages: list[ChatCompletionMessageParam] = [
@@ -329,7 +344,7 @@ class AssistantService:
                     if arguments is not None:
                         name = call.function.name
                         if owners[name] == "calendar" and name in CALENDAR_WRITE_TOOLS:
-                            ready, preview = await self._prepare_change(name, arguments, deadline)
+                            ready, preview = await self._prepare_change(calendar, name, arguments, deadline)
                             record_tool_call(name, status="pending" if ready else "error")
                             if ready:
                                 if changes:
@@ -343,7 +358,7 @@ class AssistantService:
                             try:
                                 async with asyncio.timeout_at(deadline):
                                     result = await self._read_tool(
-                                        self._mail, name, arguments, "Не удалось получить письма."
+                                        mail, name, arguments, "Не удалось получить письма."
                                     )
                             except TimeoutError:
                                 record_tool_call(name, status="error")
@@ -355,7 +370,9 @@ class AssistantService:
                                 progress(Stage.CALENDAR)
                             try:
                                 async with asyncio.timeout_at(deadline):
-                                    result = await self._read_calendar(name, arguments)
+                                    result = await self._read_tool(
+                                        calendar, name, arguments, "Не удалось получить события календаря."
+                                    )
                             except TimeoutError:
                                 record_tool_call(name, status="error")
                                 if changes:
@@ -418,11 +435,12 @@ class AssistantService:
             return ""
         return summary[:MAX_MEMORY_SUMMARY]
 
-    async def execute(self, proposal: CalendarProposal) -> str:
-        if self._calendar is None or proposal.name not in CALENDAR_WRITE_TOOLS:
+    async def execute(self, proposal: CalendarProposal, *, personal_calendar: PersonalGoogleCalendar | None = None) -> str:
+        calendar = personal_calendar or self._calendar
+        if calendar is None or proposal.name not in CALENDAR_WRITE_TOOLS:
             raise MCPError("Изменение календаря недоступно.")
         try:
-            result = await self._calendar.call_tool(proposal.name, proposal.arguments)
+            result = await calendar.call_tool(proposal.name, proposal.arguments)
         except (MCPError, asyncio.CancelledError):
             record_tool_call(proposal.name, status="error")
             raise
@@ -431,14 +449,16 @@ class AssistantService:
             raise MCPError("Календарный сервер сообщил об ошибке изменения.")
         record_tool_call(proposal.name)
         message = CALENDAR_ACTIONS[proposal.name][1]
-        if getattr(self._calendar, "trusted_results", False):
+        if getattr(calendar, "trusted_results", False):
             data = result.get("structuredContent")
             if isinstance(data, dict) and isinstance(data.get("message"), str):
                 message = data["message"]
         return message
 
-    async def _prepare_change(self, name: str, arguments: dict, deadline: float) -> tuple[bool, str]:
-        prepare = getattr(self._calendar, "prepare", None)
+    async def _prepare_change(
+        self, calendar: CalendarMCP | CalendarTools | None, name: str, arguments: dict, deadline: float,
+    ) -> tuple[bool, str]:
+        prepare = getattr(calendar, "prepare", None)
         if prepare is None:
             return True, _confirmation_preview(name, arguments)
         try:
@@ -446,11 +466,6 @@ class AssistantService:
                 return await prepare(name, arguments)
         except TimeoutError:
             return False, "Календарь не ответил вовремя. Сообщи об этом пользователю."
-
-    async def _read_calendar(self, name: str, arguments: dict) -> str:
-        return await self._read_tool(
-            self._calendar, name, arguments, "Не удалось получить события календаря."
-        )
 
     async def _read_tool(self, provider, name: str, arguments: dict, failure: str) -> str:
         try:

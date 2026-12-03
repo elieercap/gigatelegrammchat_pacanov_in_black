@@ -15,11 +15,12 @@ from openai import APIError, APITimeoutError
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 from .agent_protocol import (
-    MAX_IMAGE_SIZE, MAX_ITEM_ID, MAX_ITEM_TITLE, MAX_LIST_PAGE, MAX_REPLY_OPTIONS, PROGRESS_MEDIA_TYPE,
-    TOKEN_PATTERN, ListOperation, Progress, Stage,
+    GOOGLE_RECEIPT_PATTERN, MAX_IMAGE_SIZE, MAX_ITEM_ID, MAX_ITEM_TITLE, MAX_LIST_PAGE, MAX_REPLY_OPTIONS,
+    PROGRESS_MEDIA_TYPE, TOKEN_PATTERN, GoogleIntegration, ListOperation, Progress, Stage,
 )
 from .backends import IncompleteTranscription, OCRUnavailable
 from .conversation import ConversationService, TelegramAccessDenied
+from .google_oauth import BOT_USERNAME_PATTERN
 from .list_service import ListInputError
 from .mail_tools import DEFAULT_LIMIT, MAX_LIMIT
 from .usage import track_activity
@@ -107,6 +108,18 @@ class MailRequest(UserRequest):
     important: bool = Field(default=False, strict=True)
 
 
+class GoogleBeginRequest(UserRequest):
+    action: Literal["begin_google"]
+    integration: GoogleIntegration
+    bot_username: str = Field(pattern=BOT_USERNAME_PATTERN)
+
+
+class GoogleConfirmRequest(UserRequest):
+    action: Literal["confirm_google"]
+    integration: GoogleIntegration
+    receipt: str = Field(pattern=GOOGLE_RECEIPT_PATTERN)
+
+
 class SnoozeRequest(UserRequest):
     action: Literal["snooze_alarm"]
     alarm_id: int = Field(gt=0, le=MAX_ITEM_ID, strict=True)
@@ -142,6 +155,7 @@ Action = (
     AnswerRequest | PhotoRequest | TranscribeRequest | ConfirmationRequest | DeleteDataRequest
     | GetSettingsRequest | SetSettingsRequest | AdminStatusRequest | ListRequest | ReplyChoiceRequest
     | ResetContextRequest | RegisterRequest | MailRequest | SnoozeRequest | PostponeRequest | DigestRequest
+    | GoogleBeginRequest | GoogleConfirmRequest
 )
 AgentRequest = AnswerRequest | PhotoRequest | ReplyChoiceRequest
 AssistantRequest = TypeAdapter(Annotated[Action, Field(discriminator="action")])
@@ -232,6 +246,10 @@ async def _perform_action(
                 result = await service.unread_mail(
                     payload.user_id, payload.chat_id, payload.limit, important=payload.important,
                 )
+            elif isinstance(payload, GoogleBeginRequest):
+                return await service.begin_google(payload.user_id, payload.chat_id, payload.integration, payload.bot_username)
+            elif isinstance(payload, GoogleConfirmRequest):
+                result = await service.confirm_google(payload.user_id, payload.chat_id, payload.integration, payload.receipt)
             elif isinstance(payload, SnoozeRequest):
                 result = await service.snooze_alarm(payload.user_id, payload.chat_id, payload.alarm_id)
             elif isinstance(payload, PostponeRequest):

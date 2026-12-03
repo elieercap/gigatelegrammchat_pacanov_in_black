@@ -218,6 +218,7 @@ jobs:
           GMAIL_OAUTH_CLIENT_ID: ${{ vars.GMAIL_OAUTH_CLIENT_ID }}
           GMAIL_OAUTH_CLIENT_SECRET: ${{ secrets.GMAIL_OAUTH_CLIENT_SECRET }}
           GMAIL_OAUTH_REFRESH_TOKEN: ${{ secrets.GMAIL_OAUTH_REFRESH_TOKEN }}
+          GMAIL_OAUTH_REDIRECT_URI: ${{ vars.GMAIL_OAUTH_REDIRECT_URI }}
           WEBAPP_URL: ${{ vars.WEBAPP_URL }}
           SITE_PORT: ${{ vars.SITE_PORT }}
         run: |
@@ -279,7 +280,7 @@ jobs:
                        "GOOGLE_CALENDAR_FAMILY_ID", "YANDEX_CALDAV_USER", "YANDEX_CALDAV_PASSWORD",
                        "YANDEX_CALENDAR_WORK", "YANDEX_CALENDAR_FAMILY", "MAIL_IMAP_HOST", "MAIL_IMAP_PORT",
                        "MAIL_IMAP_USER", "MAIL_IMAP_PASSWORD", "GMAIL_OAUTH_CLIENT_ID",
-                       "GMAIL_OAUTH_CLIENT_SECRET", "GMAIL_OAUTH_REFRESH_TOKEN",
+                       "GMAIL_OAUTH_CLIENT_SECRET", "GMAIL_OAUTH_REFRESH_TOKEN", "GMAIL_OAUTH_REDIRECT_URI",
                        "WEBAPP_URL", "SITE_PORT",
                        *(("BOT_TOKEN",) if telegram_enabled else ())):
               value = os.environ[name]

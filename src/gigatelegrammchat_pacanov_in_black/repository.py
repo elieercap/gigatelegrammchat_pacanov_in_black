@@ -79,6 +79,34 @@ class SQLiteRepository:
                 CREATE TABLE IF NOT EXISTS users (
                     id TEXT NOT NULL PRIMARY KEY
                 );
+                CREATE TABLE IF NOT EXISTS gmail_accounts (
+                    owner TEXT NOT NULL PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    payload BLOB NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS gmail_pending (
+                    owner TEXT NOT NULL PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    nonce TEXT NOT NULL UNIQUE,
+                    phase TEXT NOT NULL,
+                    payload BLOB NOT NULL,
+                    expires REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS google_accounts (
+                    owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    integration TEXT NOT NULL,
+                    payload BLOB NOT NULL,
+                    PRIMARY KEY (owner, integration)
+                );
+                INSERT OR IGNORE INTO google_accounts (owner, integration, payload)
+                    SELECT owner, 'gmail', payload FROM gmail_accounts;
+                CREATE TABLE IF NOT EXISTS google_pending (
+                    owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    integration TEXT NOT NULL,
+                    nonce TEXT NOT NULL UNIQUE,
+                    phase TEXT NOT NULL,
+                    payload BLOB NOT NULL,
+                    expires REAL NOT NULL,
+                    PRIMARY KEY (owner, integration)
+                );
                 CREATE TABLE IF NOT EXISTS sessions (
                     id TEXT NOT NULL PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE
@@ -447,11 +475,70 @@ class SQLiteRepository:
                 (now - CONTEXT_RETENTION_SECONDS,),
             )
             connection.execute("DELETE FROM pending_confirmations WHERE expires_at <= ?", (now,))
+            connection.execute("DELETE FROM gmail_pending WHERE expires <= ?", (now,))
+            connection.execute("DELETE FROM google_pending WHERE expires <= ?", (now,))
             connection.execute(
                 "DELETE FROM todo_list WHERE done = 1 AND completed_at <= ?",
                 (now - COMPLETED_TODO_RETENTION_SECONDS,),
             )
             connection.execute("DELETE FROM activity_events WHERE at < ?", (now - EVENT_RETENTION_SECONDS,))
+
+    def store_google_link(self, user_id: int, integration: str, state: str, payload: dict, expires_at: float) -> None:
+        owner = self._user_scope(user_id)
+        encrypted = self._encrypt(payload)
+        with self._connection() as connection:
+            connection.execute("INSERT OR IGNORE INTO users (id) VALUES (?)", (owner,))
+            connection.execute(
+                """INSERT INTO google_pending (owner, integration, nonce, phase, payload, expires)
+                   VALUES (?, ?, ?, 'start', ?, ?)
+                   ON CONFLICT(owner, integration) DO UPDATE SET nonce = excluded.nonce, phase = excluded.phase,
+                       payload = excluded.payload, expires = excluded.expires""",
+                (owner, integration, state, encrypted, expires_at),
+            )
+
+    def claim_google_link(self, state: str, now: float) -> tuple[str, dict] | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                """UPDATE google_pending SET phase = 'exchange'
+                   WHERE nonce = ? AND phase = 'start' AND expires > ? RETURNING integration, payload""",
+                (state, now),
+            ).fetchone()
+        return (row[0], self._decrypt(row[1])) if row is not None else None
+
+    def store_google_receipt(self, state: str, receipt: str, payload: dict, now: float) -> bool:
+        encrypted = self._encrypt(payload)
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """UPDATE google_pending SET phase = 'confirm', nonce = ?, payload = ?
+                   WHERE nonce = ? AND phase = 'exchange' AND expires > ?""",
+                (receipt, encrypted, state, now),
+            )
+            return cursor.rowcount == 1
+
+    def confirm_google_link(self, user_id: int, integration: str, receipt: str, client_id: str, now: float) -> bool:
+        owner = self._user_scope(user_id)
+        with self._connection() as connection:
+            row = connection.execute(
+                """DELETE FROM google_pending WHERE owner = ? AND integration = ? AND phase = 'confirm'
+                   AND nonce = ? AND expires > ? RETURNING payload""",
+                (owner, integration, receipt, now),
+            ).fetchone()
+            if row is None or self._decrypt(row[0]).get("client_id") != client_id:
+                return False
+            connection.execute(
+                """INSERT INTO google_accounts (owner, integration, payload) VALUES (?, ?, ?)
+                   ON CONFLICT(owner, integration) DO UPDATE SET payload = excluded.payload""",
+                (owner, integration, row[0]),
+            )
+            return True
+
+    def google_account(self, user_id: int, integration: str) -> dict | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT payload FROM google_accounts WHERE owner = ? AND integration = ?",
+                (self._user_scope(user_id), integration),
+            ).fetchone()
+        return self._decrypt(row[0]) if row is not None else None
 
     def history(self, user_id: int, chat_id: int, limit: int) -> list[dict]:
         if limit <= 0:

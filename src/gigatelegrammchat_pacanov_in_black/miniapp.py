@@ -133,11 +133,10 @@ def create_miniapp_router(
         return [alarm.as_dict() for alarm in found]
 
     async def events(current: ConversationService, user_id: int, period: str) -> dict:
-        if not current.has_personal_access(user_id):
-            return {"status": "no_access"}
-        calendar = getattr(current.assistant, "calendar", None)
+        calendar = await current.calendar_for(user_id)
         if not hasattr(calendar, "get_events"):
-            return {"status": "not_configured"}
+            status = "not_configured" if current.has_personal_access(user_id) else "no_access"
+            return {"status": status}
         try:
             data = await asyncio.wait_for(calendar.get_events(period), CALENDAR_TIMEOUT)
         except Exception as exc:  # календарь недоступен: остальное приложение работает

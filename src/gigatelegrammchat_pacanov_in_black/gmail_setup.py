@@ -16,10 +16,10 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import httpx
 from dotenv import set_key
 
-from .gmail import GMAIL_API, GMAIL_FIELDS, HTTP_TIMEOUT, READ_SCOPE, TOKEN_URL
+from .gmail import GMAIL_API, GMAIL_FIELDS, HTTP_TIMEOUT, READ_SCOPE
+from .google_tokens import AUTH_URL, TOKEN_URL
 
 REDIRECT_URI = "http://localhost:3000/auth/google"
-AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 
 
 def _receive_code(client_id: str, verifier: str) -> str:

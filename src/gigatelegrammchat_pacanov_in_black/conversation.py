@@ -14,9 +14,15 @@ from openai.types.chat import ChatCompletionMessageParam
 
 from .alarms import POSTPONE_NAME, TZ, WEEKDAYS_SHORT, AlarmStore, UserAlarmTools, UserToolset
 from .guardrails import check_answer, check_request, refuse
-from .agent_protocol import REPLY_BUTTON_TOOL, SNOOZE_MINUTES, ListKind, ListOperation, Progress, Stage
+from .agent_protocol import (
+    CALENDAR_CONNECTION_KEY, GOOGLE_INTEGRATIONS, REPLY_BUTTON_TOOL, SNOOZE_MINUTES,
+    GoogleIntegration, ListKind, ListOperation, Progress, Stage,
+)
 from .assistant import AssistantService, CalendarProposal, ReplyButtons
-from .calendar_mcp import MCPError
+from .calendar_mcp import CalendarMCP, MCPError
+from .gmail import GmailMailTools
+from .google_calendar import CalendarTools, PersonalGoogleCalendar
+from .google_oauth import GoogleOAuth
 from .repository import SQLiteRepository
 from .list_service import LIST_NAMES, ListService, UserListTools
 
@@ -46,6 +52,7 @@ class ConversationService:
         user_locks: tuple[asyncio.Lock, ...] | None = None,
         demo_access: bool = False,
         gmail_owner_id: int | None = None,
+        google_oauth: GoogleOAuth | None = None,
         alarms: AlarmStore | None = None,
     ):
         self.assistant = assistant
@@ -55,6 +62,7 @@ class ConversationService:
         # Демо-режим для жюри: календари и почта демо-аккаунта доступны всем в личном чате.
         self.demo_access = demo_access
         self.gmail_owner_id = gmail_owner_id
+        self.google_oauth = google_oauth
         self.alarms = alarms
         self.admin_ids = admin_ids
         self.user_locks = user_locks or tuple(asyncio.Lock() for _ in range(64))
@@ -70,18 +78,65 @@ class ConversationService:
         return self.has_personal_access(user_id)
 
     async def unread_mail(self, user_id: int, chat_id: int, limit: int, *, important: bool = False) -> str:
-        if chat_id != user_id or not self.has_mail_access(user_id):
+        if chat_id != user_id:
             raise TelegramAccessDenied("Почта доступна только пользователям с доступом в личном чате.")
-        result = await self.assistant.unread_mail(limit, important=important)
+        personal_mail = await self.linked_gmail(user_id)
+        if personal_mail is None:
+            has_access = self.has_mail_access(user_id)
+            if self.google_oauth is not None and not (has_access and self.assistant.has_mail):
+                return "Чтобы подключить личную почту, отправь /gmail."
+            if not has_access:
+                raise TelegramAccessDenied("Почта доступна только пользователям с доступом в личном чате.")
+            result = await self.assistant.unread_mail(limit, important=important)
+        else:
+            result = await self.assistant.unread_mail(limit, important=important, personal_mail=personal_mail)
         return check_answer(result) if important else result
 
-    def user_tools(self, user_id: int) -> UserListTools | UserToolset:
+    async def linked_gmail(self, user_id: int) -> GmailMailTools | None:
+        if self.google_oauth is None:
+            return None
+        return await asyncio.to_thread(self.google_oauth.mail_for, user_id)
+
+    async def calendar_for(self, user_id: int) -> CalendarMCP | CalendarTools | None:
+        if self.google_oauth is not None:
+            personal = await asyncio.to_thread(self.google_oauth.calendar_for, user_id)
+            if personal is not None:
+                return personal
+        if self.has_personal_access(user_id):
+            return getattr(self.assistant, "calendar", None)
+        return None
+
+    async def begin_google(
+        self, user_id: int, chat_id: int, integration: GoogleIntegration, bot_username: str,
+    ) -> dict[str, object]:
+        if user_id != chat_id:
+            raise TelegramAccessDenied("Подключение Google доступно в личном чате с ботом.")
+        name = GOOGLE_INTEGRATIONS[integration]
+        if self.google_oauth is None:
+            return {"result": f"Подключение «{name}» через Telegram пока не настроено."}
+        url = await asyncio.to_thread(self.google_oauth.begin, user_id, integration, bot_username)
+        return {"result": f"Подтверди доступ к «{name}» в Google и вернись в этот чат. Ссылка действует 10 минут.", "url": url}
+
+    async def confirm_google(self, user_id: int, chat_id: int, integration: GoogleIntegration, receipt: str) -> str:
+        if user_id != chat_id:
+            raise TelegramAccessDenied("Подключение Google доступно в личном чате с ботом.")
+        async with self.lock_for(user_id):
+            ok = self.google_oauth is not None and await asyncio.to_thread(
+                self.google_oauth.confirm, user_id, integration, receipt,
+            )
+        if not ok:
+            return f"Ссылка подтверждения недействительна или истекла. Отправь /{integration}, чтобы начать заново."
+        if integration == "gmail":
+            return "Gmail подключён. Команда /mail покажет непрочитанные письма."
+        return "Google Календарь подключён. Команды /today и /week покажут расписание."
+
+    def user_tools(self, user_id: int, *, personal_calendar: PersonalGoogleCalendar | None = None) -> UserListTools | UserToolset:
         """Списки пользователя, а при подключённом планировщике ещё и будильники."""
         lists = UserListTools(self.lists, user_id)
         if self.alarms is None:
             return lists
-        calendar = getattr(self.assistant, "calendar", None)
-        reminders = self.has_personal_access(user_id) and hasattr(calendar, "upcoming")
+        shared_calendar = getattr(self.assistant, "calendar", None)
+        reminders = personal_calendar is not None or (self.has_personal_access(user_id) and hasattr(shared_calendar, "upcoming"))
         # В личном чате Telegram chat_id совпадает с user_id.
         return UserToolset(lists, UserAlarmTools(self.alarms, user_id, user_id, reminders=reminders))
 
@@ -149,11 +204,19 @@ class ConversationService:
             except (APIError, TimeoutError, SQLiteError):
                 logger.warning("Не удалось свернуть ранний контекст личного чата.")
         history = _recent_history(context.recent)
-        allow_calendar = self.has_personal_access(user_id)
-        mail_access = {} if self.gmail_owner_id is None else {"allow_mail": self.has_mail_access(user_id)}
+        calendar = await self.calendar_for(user_id)
+        personal_calendar = calendar if isinstance(calendar, PersonalGoogleCalendar) else None
+        allow_calendar = personal_calendar is not None or self.has_personal_access(user_id)
+        options = {}
+        if personal_calendar is not None:
+            options["personal_calendar"] = personal_calendar
+        if personal_calendar is not None or self.gmail_owner_id is not None:
+            options["allow_mail"] = self.has_mail_access(user_id)
+        if personal_mail := await self.linked_gmail(user_id):
+            options.update(allow_mail=True, personal_mail=personal_mail)
         result, proposal = await self.assistant.respond(
-            text, lists=self.user_tools(user_id), allow_calendar=allow_calendar,
-            history=history, memory=memory, progress=progress, **mail_access,
+            text, lists=self.user_tools(user_id, personal_calendar=personal_calendar), allow_calendar=allow_calendar,
+            history=history, memory=memory, progress=progress, **options,
         )
         if not isinstance(proposal, CalendarProposal):
             # Текст подтверждения календаря формирует код, остальное — модель: проверяем на код.
@@ -164,10 +227,13 @@ class ConversationService:
         if isinstance(proposal, CalendarProposal) and allow_calendar:
             confirmation_id = self.confirmation_prefix + secrets.token_urlsafe(18)
             now = time()
+            arguments = dict(proposal.arguments)
+            if personal_calendar is not None:
+                arguments[CALENDAR_CONNECTION_KEY] = personal_calendar.connection_id
             await asyncio.to_thread(
                 self.repository.store_confirmation,
                 confirmation_id, user_id, user_id, proposal.name,
-                proposal.arguments, now + CONFIRMATION_TTL, now,
+                arguments, now + CONFIRMATION_TTL, now,
             )
             response["confirmation_id"] = confirmation_id
         elif isinstance(proposal, ReplyButtons):
@@ -271,16 +337,22 @@ class ConversationService:
         self, action: str, confirmation_id: str, user_id: int, chat_id: int
     ) -> str:
         unavailable = "Подтверждение недоступно или уже обработано."
-        if not self.has_personal_access(user_id) or user_id != chat_id:
+        if user_id != chat_id:
             return unavailable
         if not confirmation_id.startswith(self.confirmation_prefix):
             return unavailable
         async with self.lock_for(user_id):
+            calendar = await self.calendar_for(user_id)
+            if calendar is None and not self.has_personal_access(user_id):
+                return unavailable
             pending = await asyncio.to_thread(
                 self.repository.take_confirmation, confirmation_id, user_id, chat_id, time()
             )
             if pending is None:
                 return unavailable
+            name, arguments = pending
+            if arguments.pop(CALENDAR_CONNECTION_KEY, None) != getattr(calendar, "connection_id", None):
+                return "Календарь изменился. Отправь запрос заново."
             if action == "cancel":
                 result = "Изменение отменено."
                 user_message = "Отменить изменение календаря"
@@ -288,7 +360,11 @@ class ConversationService:
                 user_message = "Подтвердить изменение календаря"
                 try:
                     async with asyncio.timeout(35):
-                        result = await self.assistant.execute(CalendarProposal(*pending))
+                        proposal = CalendarProposal(name, arguments)
+                        if isinstance(calendar, PersonalGoogleCalendar):
+                            result = await self.assistant.execute(proposal, personal_calendar=calendar)
+                        else:
+                            result = await self.assistant.execute(proposal)
                 except (MCPError, TimeoutError):
                     logger.warning("Не удалось подтвердить результат изменения календаря.")
                     result = "Результат не подтверждён. Проверьте календарь перед повтором."
@@ -314,14 +390,20 @@ class ConversationService:
     async def postpone_event(self, token: str, user_id: int, chat_id: int) -> dict[str, object]:
         """Кнопка «Перенести» из напоминания: показывает «Было / Станет» и ждёт подтверждения."""
         unavailable = {"result": "Кнопка больше недоступна. Попроси перенести событие сообщением."}
-        prepare = getattr(self.assistant.calendar, "prepare", None)
-        if user_id != chat_id or not self.has_personal_access(user_id) or prepare is None:
+        if user_id != chat_id:
             return unavailable
         async with self.lock_for(user_id):
+            calendar = await self.calendar_for(user_id)
+            prepare = getattr(calendar, "prepare", None)
+            if prepare is None:
+                return unavailable
             pending = await asyncio.to_thread(self.repository.take_confirmation, token, user_id, chat_id, time())
             if pending is None or pending[0] != POSTPONE_NAME:
                 return unavailable
             name, arguments = "reschedule_calendar_event", pending[1]
+            connection_id = arguments.pop(CALENDAR_CONNECTION_KEY, None)
+            if connection_id != getattr(calendar, "connection_id", None):
+                return unavailable
             try:
                 async with asyncio.timeout(20):
                     ok, text = await prepare(name, arguments)
@@ -331,6 +413,8 @@ class ConversationService:
                 return {"result": text}
             confirmation_id = self.confirmation_prefix + secrets.token_urlsafe(18)
             now = time()
+            if connection_id is not None:
+                arguments[CALENDAR_CONNECTION_KEY] = connection_id
             await asyncio.to_thread(
                 self.repository.store_confirmation,
                 confirmation_id, user_id, user_id, name, arguments, now + CONFIRMATION_TTL, now,
@@ -342,8 +426,8 @@ class ConversationService:
         now = (now or datetime.now(TZ)).astimezone(TZ)
         today = f"{WEEKDAYS_SHORT[now.weekday()]} {now:%d.%m}"
         lines = [f"🌅 Доброе утро! Сегодня {today}."]
-        calendar = self.assistant.calendar
-        if self.has_personal_access(user_id) and hasattr(calendar, "get_events"):
+        calendar = await self.calendar_for(user_id)
+        if hasattr(calendar, "get_events"):
             try:
                 async with asyncio.timeout(15):
                     data = await calendar.get_events("today")
@@ -362,10 +446,11 @@ class ConversationService:
         lines += [f"• {title}" for title in todo]
         if page.pages > 1:
             lines.append("• … остальные в /todo")
-        if self.has_mail_access(user_id):
+        personal_mail = await self.linked_gmail(user_id)
+        if personal_mail is not None or self.has_mail_access(user_id):
             try:
                 async with asyncio.timeout(15):
-                    mail = await self.assistant.unread_overview(3)
+                    mail = await self.assistant.unread_overview(3, personal_mail=personal_mail)
             except (MCPError, TimeoutError):
                 lines += ["", "✉️ Почта сейчас недоступна."]
             else:

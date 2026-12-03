@@ -8,12 +8,13 @@ from datetime import datetime
 
 import httpx
 
+from .google_tokens import GoogleAccessExpired, GoogleRefreshToken
 from .mail_tools import SNIPPET_LENGTH, TZ, WEEKDAYS_SHORT, MailError, UnreadMailTools
 
-TOKEN_URL = "https://oauth2.googleapis.com/token"
 GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me"
 READ_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 GMAIL_FIELDS = ("GMAIL_OAUTH_CLIENT_ID", "GMAIL_OAUTH_CLIENT_SECRET", "GMAIL_OAUTH_REFRESH_TOKEN")
+GMAIL_REDIRECT_SETTING = "GMAIL_OAUTH_REDIRECT_URI"
 HTTP_TIMEOUT = 10.0
 
 
@@ -45,12 +46,7 @@ class GmailMailTools(UnreadMailTools):
         self, client: httpx.AsyncClient, client_id: str, client_secret: str, refresh_token: str,
     ) -> None:
         self._client = client
-        self._credentials = {
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "refresh_token": refresh_token,
-            "grant_type": "refresh_token",
-        }
+        self._tokens = GoogleRefreshToken(client, client_id, client_secret, refresh_token)
 
     @classmethod
     def from_settings(cls, values: Mapping[str, str], client: httpx.AsyncClient) -> "GmailMailTools":
@@ -61,7 +57,7 @@ class GmailMailTools(UnreadMailTools):
 
     async def _fetch_unread(self, limit: int) -> dict:
         try:
-            token = await self._refresh_access_token()
+            token = await self._tokens.token()
             headers = {"Authorization": f"Bearer {token}"}
             response = await self._client.get(
                 f"{GMAIL_API}/messages",
@@ -78,6 +74,8 @@ class GmailMailTools(UnreadMailTools):
             ids = [item["id"] for item in page.get("messages", [])][:limit]
             messages = await asyncio.gather(*(self._get_message(message_id, headers) for message_id in ids))
             emails = [_summarize(message) for message in messages if message is not None]
+        except GoogleAccessExpired:
+            raise MailError("Доступ к Gmail истёк или отозван. Подключите аккаунт заново.") from None
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code in (401, 403):
                 raise MailError("Gmail отклонил запрос. Проверьте согласие OAuth и доступность Gmail API.") from None
@@ -91,13 +89,6 @@ class GmailMailTools(UnreadMailTools):
             "shown": len(emails),
             "emails": emails,
         }
-
-    async def _refresh_access_token(self) -> str:
-        response = await self._client.post(TOKEN_URL, data=self._credentials, timeout=HTTP_TIMEOUT)
-        if response.status_code in (400, 401):
-            raise MailError("Доступ к Gmail истёк или отозван. Подключите аккаунт заново.")
-        response.raise_for_status()
-        return response.json()["access_token"]
 
     async def _get_message(self, message_id: str, headers: dict[str, str]) -> dict | None:
         if not re.fullmatch(r"[A-Za-z0-9_-]+", message_id):

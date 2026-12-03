@@ -8,7 +8,9 @@ from typing import Literal, TypedDict, cast
 
 import httpx
 
-from .agent_protocol import MAX_REPLY_LABEL, MAX_REPLY_OPTIONS, ListKind, ListOperation, PROGRESS_MEDIA_TYPE, Stage
+from .agent_protocol import (
+    MAX_REPLY_LABEL, MAX_REPLY_OPTIONS, PROGRESS_MEDIA_TYPE, GoogleIntegration, ListKind, ListOperation, Stage,
+)
 
 CalendarDecision = Literal["confirm", "cancel"]
 ShowProgress = Callable[[Stage], Awaitable[None]]
@@ -135,6 +137,23 @@ class CoreClient:
         if not isinstance(data.get("digest_enabled"), bool):
             raise TypeError("Некорректный ответ ядра")
         return str(data["result"]), bool(data["digest_enabled"])
+
+    async def begin_google(
+        self, user_id: int, chat_id: int, integration: GoogleIntegration, bot_username: str,
+    ) -> tuple[str, str | None]:
+        data = await self._request_data({
+            "action": "begin_google", "user_id": user_id, "chat_id": chat_id,
+            "integration": integration, "bot_username": bot_username,
+        })
+        url = data.get("url")
+        return str(data["result"]), url if isinstance(url, str) else None
+
+    async def confirm_google(self, user_id: int, chat_id: int, integration: GoogleIntegration, receipt: str) -> str:
+        result, _ = await self._request({
+            "action": "confirm_google", "user_id": user_id, "chat_id": chat_id,
+            "integration": integration, "receipt": receipt,
+        })
+        return result
 
     async def transcribe(self, audio: bytes, user_id: int | None = None) -> str:
         payload: dict[str, str | int] = {"action": "transcribe", "audio": b64encode(audio).decode("ascii")}

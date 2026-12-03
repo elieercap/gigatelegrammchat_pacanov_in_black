@@ -7,7 +7,7 @@ import re
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager, suppress
 from importlib.metadata import PackageNotFoundError, version
-from typing import Literal
+from typing import Literal, cast
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatType
@@ -22,7 +22,9 @@ from aiogram.types import (
 from aiogram.utils.token import TokenValidationError
 import httpx
 
-from .agent_protocol import MAX_IMAGE_SIZE, MAX_ITEM_TITLE, ListKind, ListOperation, Stage
+from .agent_protocol import (
+    GOOGLE_INTEGRATIONS, MAX_IMAGE_SIZE, MAX_ITEM_TITLE, GoogleIntegration, ListKind, ListOperation, Stage,
+)
 from .core_client import AgentReply, CalendarDecision, CoreActionError, CoreClient, ListView, ShowProgress
 from .mail_tools import DEFAULT_LIMIT, MAX_LIMIT
 
@@ -42,11 +44,8 @@ _STAGE_LABELS = {
 }
 # Быстрые команды из ТЗ отправляют ассистенту готовый запрос.
 _QUICK_REQUESTS = {
-    "today": (
-        "Что у меня сегодня? Покажи события из рабочего и семейного календарей по времени "
-        "и невыполненные дела."
-    ),
-    "week": "Какие у меня события на ближайшую неделю в рабочем и семейном календарях?",
+    "today": "Что у меня сегодня? Покажи события из подключённых календарей по времени и невыполненные дела.",
+    "week": "Какие у меня события на ближайшую неделю в подключённых календарях?",
     "alarms": "Покажи мои активные будильники.",
     "reminders": "Включи напоминания за 30 минут до событий моих календарей.",
 }
@@ -565,6 +564,29 @@ async def cmd_mail(m: Message, assistant: CoreClient) -> None:
     await show_mail(m, assistant, m.from_user.id)
 
 
+@dp.message(Command(*GOOGLE_INTEGRATIONS))
+async def cmd_google_integration(m: Message, assistant: CoreClient, bot: Bot, command: CommandObject) -> None:
+    if m.chat.type != ChatType.PRIVATE or m.from_user is None:
+        await m.answer("Подключение Google доступно в личном чате с ботом.")
+        return
+    integration = cast(GoogleIntegration, command.command)
+    name = GOOGLE_INTEGRATIONS[integration]
+    try:
+        username = (await bot.me()).username
+        if not username:
+            await m.answer("Не удалось определить имя бота. Попробуй позже.")
+            return
+        text, url = await assistant.begin_google(m.from_user.id, m.chat.id, integration, username)
+    except Exception:
+        logger.exception("Не удалось начать подключение Google")
+        await m.answer("Не удалось открыть подключение Google. Попробуй позже.")
+        return
+    keyboard = None
+    if url:
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"Подключить {name}", url=url)]])
+    await m.answer(text, reply_markup=keyboard)
+
+
 @dp.callback_query(MenuAction.filter())
 async def on_menu_action(query: CallbackQuery, callback_data: MenuAction, assistant: CoreClient) -> None:
     m = query.message
@@ -610,7 +632,24 @@ async def on_list_action(query: CallbackQuery, callback_data: TodoAction, assist
 
 
 @dp.message(CommandStart())
-async def cmd_start(m: Message, assistant: CoreClient) -> None:
+async def cmd_start(m: Message, assistant: CoreClient, command: CommandObject) -> None:
+    service, separator, receipt = (command.args or "").partition("_")
+    if separator and service in GOOGLE_INTEGRATIONS:
+        if m.chat.type != ChatType.PRIVATE or m.from_user is None:
+            await m.answer("Подключение Google доступно в личном чате с ботом.")
+            return
+        integration = cast(GoogleIntegration, service)
+        try:
+            text = await assistant.confirm_google(m.from_user.id, m.chat.id, integration, receipt)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 422:
+                text = f"Ссылка подтверждения недействительна. Отправь /{integration}, чтобы начать заново."
+            else:
+                text = "Не удалось подтвердить подключение. Попробуй ещё раз."
+        except httpx.RequestError:
+            text = "Не удалось подтвердить подключение. Попробуй ещё раз."
+        await m.answer(text)
+        return
     if m.from_user is not None and not m.from_user.is_bot:
         try:
             await assistant.register(m.from_user.id, m.chat.id)
@@ -657,7 +696,8 @@ async def cmd_help(m: Message) -> None:
     if m.chat.type == ChatType.PRIVATE:
         text += "\n/menu — открыть кнопки быстрых действий."
         text += "\n/today — события и дела на сегодня.\n/week — события на неделю."
-        text += "\n/mail — непрочитанные письма."
+        text += "\n/calendar — подключить личный Google Календарь."
+        text += "\n/gmail — подключить личный Gmail.\n/mail — непрочитанные письма."
         text += "\n/alarms — мои будильники. Поставить: «Поставь будильник на 7:00» или «через 5 минут»."
         text += "\n/reminders — напоминания за 30 минут до событий календаря."
         text += "\n/digest — сводка на день; её можно получать каждое утро в 8:00."
@@ -865,6 +905,8 @@ async def run_bot() -> None:
                      BotCommand(command="help", description="Помощь"),
                      BotCommand(command="today", description="План на сегодня"),
                      BotCommand(command="week", description="События на неделю"),
+                     BotCommand(command="calendar", description="Подключить Google Календарь"),
+                     BotCommand(command="gmail", description="Подключить Gmail"),
                      BotCommand(command="mail", description="Непрочитанные письма"),
                      BotCommand(command="alarms", description="Мои будильники"),
                      BotCommand(command="reminders", description="Напоминания о событиях"),

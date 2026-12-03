@@ -18,23 +18,26 @@ from typing import Any, Protocol
 from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo
 
+import httpx
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from .calendar_mcp import MCPError
+from .google_tokens import GoogleAccessExpired, GoogleRefreshToken, TOKEN_URL
 
 TZ = ZoneInfo("Asia/Yakutsk")
 SCOPE = "https://www.googleapis.com/auth/calendar.events"
-DEFAULT_TOKEN_URI = "https://oauth2.googleapis.com/token"
+PERSONAL_EVENTS_SCOPE = "https://www.googleapis.com/auth/calendar.events.owned"
+DEFAULT_TOKEN_URI = TOKEN_URL
 API_BASE = "https://www.googleapis.com/calendar/v3"
 REQUEST_TIMEOUT = 15
 MAX_EVENTS_PER_CALENDAR = 100
 WEEKDAYS_SHORT = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
-CALENDAR_LABELS = {"work": "Работа", "family": "Семья"}
-CALENDAR_GENITIVE = {"work": "рабочем", "family": "семейном"}
+CALENDAR_LABELS = {"work": "Работа", "family": "Семья", "personal": "Личный"}
+CALENDAR_GENITIVE = {"work": "рабочем", "family": "семейном", "personal": "личном"}
 DATE_RE = r"^\d{4}-\d{2}-\d{2}$"
 TIME_RE = r"^([01]\d|2[0-3]):[0-5]\d$"
-EVENT_ID_RE = r"^(work|family):[A-Za-z0-9_-]{1,1024}$"
+EVENT_ID_RE = r"^(work|family|personal):[A-Za-z0-9_-]{1,1024}$"
 PERIOD_RE = r"^(today|tomorrow|week|\d{4}-\d{2}-\d{2})$"
 
 PROMPT = (
@@ -52,6 +55,10 @@ logger = logging.getLogger(__name__)
 
 class HTTPClient(Protocol):
     async def request(self, method: str, url: str, **kwargs: Any) -> Any: ...
+
+
+class CalendarTokens(Protocol):
+    async def token(self) -> str: ...
 
 
 class CalendarInputError(ValueError):
@@ -189,7 +196,7 @@ class ServiceAccountTokens:
 
 
 class CalendarTools:
-    """Инструменты get/create/reschedule/cancel поверх рабочего и семейного календарей.
+    """Инструменты get/create/reschedule/cancel поверх подключённых календарей.
 
     Объединение, сортировка, метки, проверка времени и тексты подтверждений общие;
     подклассы реализуют доступ к конкретному сервису: _list, _fetch, _insert, _move, _remove.
@@ -225,6 +232,7 @@ class CalendarTools:
     async def list_tools(self) -> list[dict]:
         keys = list(self.calendars)
         calendar_enum = {"type": "string", "enum": keys}
+        calendar_names = ", ".join(f"{CALENDAR_LABELS[key]} ({key})" for key in keys)
         time_fields = {
             "date": {"type": "string", "pattern": DATE_RE, "description": "Дата YYYY-MM-DD"},
             "start_time": {"type": "string", "pattern": TIME_RE, "description": "Время начала HH:MM"},
@@ -238,8 +246,7 @@ class CalendarTools:
             {
                 "name": "get_calendar_events",
                 "description": (
-                    "События из рабочего (work) и семейного (family) календарей, объединённые и "
-                    "отсортированные по времени, с пометкой календаря."
+                    f"События из календарей {calendar_names}, отсортированные по времени, с пометкой календаря."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -258,7 +265,7 @@ class CalendarTools:
             },
             {
                 "name": "create_calendar_event",
-                "description": "Создать событие в рабочем или семейном календаре. Требует подтверждения пользователя.",
+                "description": f"Создать событие в календаре {calendar_names}. Требует подтверждения пользователя.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -401,9 +408,10 @@ class CalendarTools:
     # Запись -----------------------------------------------------------------
 
     def _calendar_key(self, value: object) -> str:
-        if value not in self.calendars:
-            raise CalendarInputError("Выбери календарь: work (рабочий) или family (семейный).")
-        return str(value)
+        if not isinstance(value, str) or value not in self.calendars:
+            names = ", ".join(f"{key} ({CALENDAR_LABELS[key]})" for key in self.calendars)
+            raise CalendarInputError(f"Выбери календарь: {names}.")
+        return value
 
     def _interval(self, arguments: dict, *, default_minutes: int) -> tuple[datetime, datetime]:
         try:
@@ -466,13 +474,13 @@ class CalendarTools:
 
 
 class GoogleCalendarTools(CalendarTools):
-    """Два Google-календаря через сервисный аккаунт и Calendar API v3."""
+    """Доступ к подключённым календарям через Google Calendar API v3."""
 
     missing_message = "Укажите хотя бы один ID календаря (GOOGLE_CALENDAR_WORK_ID / GOOGLE_CALENDAR_FAMILY_ID)."
 
     def __init__(
         self,
-        account: Mapping[str, str],
+        account: Mapping[str, str] | CalendarTokens,
         calendars: Mapping[str, str],
         http: HTTPClient,
         *,
@@ -481,8 +489,9 @@ class GoogleCalendarTools(CalendarTools):
     ) -> None:
         super().__init__(calendars, now=now)
         self._http = http
-        self._tokens = ServiceAccountTokens(
-            account, http, clock or (lambda: self._now().timestamp())
+        self._tokens = (
+            ServiceAccountTokens(account, http, clock or (lambda: self._now().timestamp()))
+            if isinstance(account, Mapping) else account
         )
 
     @classmethod
@@ -562,7 +571,12 @@ class GoogleCalendarTools(CalendarTools):
     # HTTP -------------------------------------------------------------------
 
     async def _api(self, method: str, path: str, *, missing_ok: bool = False, **kwargs: Any) -> Any:
-        token = await self._tokens.token()
+        try:
+            token = await self._tokens.token()
+        except GoogleAccessExpired:
+            raise MCPError("Доступ к Google Календарю истёк. Подключи его заново командой /calendar.") from None
+        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            raise MCPError("Не удалось авторизоваться в Google Calendar.") from None
         try:
             response = await self._http.request(
                 method, API_BASE + path, timeout=REQUEST_TIMEOUT,
@@ -579,3 +593,16 @@ class GoogleCalendarTools(CalendarTools):
             logger.warning("Google Calendar ответил HTTP %s на %s.", response.status_code, method)
             raise MCPError("Google Calendar не выполнил запрос.")
         return response.json()
+
+
+class PersonalGoogleCalendar(GoogleCalendarTools):
+    prompt = (
+        "Доступен только основной личный Google Календарь (personal). Для просмотра вызови get_calendar_events. "
+        "Для создания используй calendar=personal. Для переноса или отмены сначала найди event_id в календаре. "
+        "Если пользователь просит другой календарь, уточни, можно ли использовать личный. "
+        "Время передавай в формате HH:MM по Якутску, даты — в формате YYYY-MM-DD."
+    )
+
+    def __init__(self, http: HTTPClient, tokens: GoogleRefreshToken, connection_id: str) -> None:
+        super().__init__(tokens, {"personal": "primary"}, http)
+        self.connection_id = connection_id

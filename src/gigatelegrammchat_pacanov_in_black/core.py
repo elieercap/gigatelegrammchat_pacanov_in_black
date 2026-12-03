@@ -15,9 +15,9 @@ from time import time
 import httpx
 import uvicorn
 from dotenv import dotenv_values
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .alarms import AlarmStore, Scheduler, SchedulerContext, TelegramNotifier
@@ -26,8 +26,9 @@ from .assistant_router import ASSISTANT_PATH, create_assistant_router
 from .backends import BackendConfig, LLMBackend, selected_provider
 from .calendar_mcp import CalendarMCP
 from .conversation import ConversationService
-from .gmail import GMAIL_FIELDS, GmailMailTools
+from .gmail import GMAIL_FIELDS, GMAIL_REDIRECT_SETTING, GmailMailTools
 from .google_calendar import GoogleCalendarTools
+from .google_oauth import GOOGLE_CALLBACK_PATH, GoogleOAuth
 from .mail_imap import ImapMailTools
 from .mail_tools import UnreadMailTools
 from .miniapp import CSP as MINIAPP_CSP, create_miniapp_router, is_miniapp_path
@@ -132,6 +133,7 @@ class CoreRuntime:
             has_access=conversation.has_personal_access,
             webapp_url=self.webapp_url,
             digest=conversation.morning_digest,
+            calendar_for=conversation.calendar_for if conversation.google_oauth is not None else None,
         )
 
     async def clean_expired_data(self) -> None:
@@ -174,9 +176,15 @@ class CoreRuntime:
             admin_ids = frozenset()
             logger.warning("Проверьте TELEGRAM_ADMIN_IDS. Администрирование в Telegram выключено.")
         assistant = AssistantService(LLMBackend(config, http_client=self.model_client), calendar, mail)
+        google_oauth = None
+        if self.telegram_enabled and values.get(GMAIL_REDIRECT_SETTING, "").strip():
+            try:
+                google_oauth = GoogleOAuth(values, self.repository, self.model_client)
+            except ValueError:
+                logger.warning("Проверьте конфигурацию подключения Google через Telegram.")
         self.conversation = ConversationService(
             assistant, self.repository, owner_id, admin_ids=admin_ids, user_locks=self.user_locks,
-            demo_access=demo_access, alarms=self.alarm_store, gmail_owner_id=gmail_owner_id,
+            demo_access=demo_access, alarms=self.alarm_store, gmail_owner_id=gmail_owner_id, google_oauth=google_oauth,
         )
         self.active_model = config.chat_model
         bot_token = values.get("BOT_TOKEN", "").strip()
@@ -218,7 +226,10 @@ class CoreRuntime:
                     logger.warning("Яндекс Календарь выключен. %s", exc)
         mail = None
         gmail_owner_id = None
-        if any(values.get(name) for name in GMAIL_FIELDS):
+        redirect_set = bool(values.get(GMAIL_REDIRECT_SETTING, "").strip())
+        if values.get("GMAIL_OAUTH_REFRESH_TOKEN", "").strip() or (
+            not redirect_set and any(values.get(name) for name in GMAIL_FIELDS)
+        ):
             try:
                 if assistant_owner_id is None:
                     raise ValueError("Для доступа к Gmail задайте ASSISTANT_OWNER_ID.")
@@ -355,6 +366,8 @@ def create_app(
     async def response_headers(request: Request, call_next):
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
+        if request.url.path == GOOGLE_CALLBACK_PATH:
+            response.headers["Referrer-Policy"] = "no-referrer"
         # Мини-приложению нужны скрипт telegram.org и показ во фрейме Telegram Web; админке — нет.
         response.headers["Content-Security-Policy"] = MINIAPP_CSP if is_miniapp_path(request.url.path) else (
             "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
@@ -366,7 +379,33 @@ def create_app(
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.get(GOOGLE_CALLBACK_PATH, response_class=PlainTextResponse)
+    async def google_callback(
+        state: str = Query(default="", max_length=128), code: str = Query(default="", max_length=4096),
+    ) -> Response:
+        link = runtime.conversation.google_oauth if runtime.conversation is not None else None
+        if link is None:
+            return PlainTextResponse("Подключение Google выключено.", status_code=503)
+        try:
+            telegram_url = await link.callback(state, code)
+        except (ValueError, httpx.HTTPError):
+            return PlainTextResponse(
+                "Подключение не завершено. Повтори /gmail или /calendar в личном чате с ботом.", status_code=400,
+            )
+        except SQLiteError:
+            return PlainTextResponse(
+                "Подключение временно недоступно. Попробуй позже.", status_code=503,
+            )
+        return RedirectResponse(telegram_url, status_code=303)
+
     return app
+
+
+def log_access_without_oauth_callback(record: logging.LogRecord) -> bool:
+    args = record.args
+    # Uvicorn передаёт путь со строкой запроса третьим аргументом.
+    return not (isinstance(args, tuple) and len(args) == 5
+                and str(args[2]).partition("?")[0] == GOOGLE_CALLBACK_PATH)
 
 
 def main() -> None:
@@ -397,6 +436,7 @@ def main() -> None:
 
     app = create_app(runtime, password, restart_core, password_configured=bool(configured_password))
     config = uvicorn.Config(app, host=args.host, port=args.port, timeout_graceful_shutdown=10)
+    logging.getLogger("uvicorn.access").addFilter(log_access_without_oauth_callback)
     server = uvicorn.Server(config)
     with config.bind_socket() as listener:
         port = listener.getsockname()[1]

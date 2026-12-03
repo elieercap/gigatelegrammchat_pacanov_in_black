@@ -36,6 +36,10 @@ Progress = Callable[[Stage], None]
 # сводка). Формат совпадает с CallbackData Telegram-воркера: «префикс:значение».
 SNOOZE_MINUTES = 10
 POSTPONE_MINUTES = 15
+GoogleIntegration = Literal["gmail", "calendar"]
+GOOGLE_INTEGRATIONS: dict[GoogleIntegration, str] = {"gmail": "Gmail", "calendar": "Google Календарь"}
+GOOGLE_RECEIPT_PATTERN = r"^[A-Za-z0-9_-]{24}$"
+CALENDAR_CONNECTION_KEY = "_calendar_connection"
 TOKEN_PATTERN = r"^[A-Za-z0-9_-]{36}$"
 OPEN_TODAY_CALLBACK = "menu:today"
 

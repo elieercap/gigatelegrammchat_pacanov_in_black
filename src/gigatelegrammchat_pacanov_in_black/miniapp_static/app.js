@@ -6,7 +6,7 @@
   const state = { period: "today", data: null, busy: false };
   const $ = (id) => document.getElementById(id);
   const CALENDAR_NOTES = {
-    no_access: "Календари доступны только владельцу аккаунта.",
+    no_access: "Подключи Google Календарь командой /calendar в личном чате с ботом.",
     not_configured: "Календари пока не подключены.",
     unavailable: "Календари сейчас недоступны. Попробуйте обновить.",
   };

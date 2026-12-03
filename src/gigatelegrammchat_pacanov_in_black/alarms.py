@@ -23,7 +23,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .agent_protocol import (
-    POSTPONE_MINUTES, SNOOZE_MINUTES, Stage, open_day_button, postpone_callback, snooze_callback,
+    CALENDAR_CONNECTION_KEY, POSTPONE_MINUTES, SNOOZE_MINUTES, Stage, open_day_button, postpone_callback, snooze_callback,
 )
 from .repository import SQLiteRepository
 
@@ -338,7 +338,7 @@ class UserAlarmTools:
                 "name": "set_event_reminders",
                 "description": (
                     f"Включить или выключить напоминания за {REMINDER_MINUTES} минут до событий "
-                    "рабочего и семейного календарей."
+                    "подключённых календарей."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -466,6 +466,7 @@ class SchedulerContext:
     has_access: Callable[[int], bool]
     webapp_url: str = ""
     digest: Callable[[int], Awaitable[str]] | None = None
+    calendar_for: Callable[[int], Awaitable[Any]] | None = None
 
 
 class Scheduler:
@@ -513,19 +514,36 @@ class Scheduler:
                 await asyncio.to_thread(self._store.release, alarm.id)
 
     async def send_event_reminders(self, context: SchedulerContext, now: float) -> None:
-        upcoming = getattr(context.calendar, "upcoming", None)
-        if upcoming is None:
+        if context.calendar_for is None and not hasattr(context.calendar, "upcoming"):
             return
         settings = await asyncio.to_thread(self._store.reminder_settings)
         targets = {
             user_id: chat_id for user_id, (chat_id, enabled) in settings.items()
-            if enabled and context.has_access(user_id)
+            if enabled and (context.calendar_for is not None or context.has_access(user_id))
         }
         # Владелец календаря получает напоминания, пока сам их не выключит.
         if context.owner_id is not None and context.owner_id not in settings:
             targets[context.owner_id] = context.owner_id
-        if not targets:
+        if context.calendar_for is None:
+            await self._send_calendar_reminders(context, context.calendar, targets, now)
             return
+
+        shared = {}
+        for user_id, chat_id in targets.items():
+            calendar = await context.calendar_for(user_id)
+            if calendar is context.calendar:
+                shared[user_id] = chat_id
+            elif calendar is not None:
+                await self._send_calendar_reminders(context, calendar, {user_id: chat_id}, now)
+        await self._send_calendar_reminders(context, context.calendar, shared, now)
+
+    async def _send_calendar_reminders(
+        self, context: SchedulerContext, calendar: Any, targets: dict[int, int], now: float,
+    ) -> None:
+        upcoming = getattr(calendar, "upcoming", None)
+        if upcoming is None or not targets:
+            return
+        connection_id = getattr(calendar, "connection_id", None)
         moment = datetime.fromtimestamp(now, TZ)
         try:
             events = await upcoming(moment, moment + timedelta(minutes=REMINDER_MINUTES, seconds=REMINDER_CHECK_SECONDS))
@@ -536,9 +554,10 @@ class Scheduler:
             minutes_left = (event.start - moment).total_seconds() / 60
             if event.all_day or not 0 < minutes_left <= REMINDER_MINUTES:
                 continue
-            key = self._store.event_key(event.public_id, event.start)
+            event_key = event.public_id if connection_id is None else f"{connection_id}/{event.public_id}"
+            key = self._store.event_key(event_key, event.start)
             text = f"🔔 Через {max(1, round(minutes_left))} мин: {event.label} «{event.title}», {event.when()}"
-            movable = hasattr(context.calendar, "prepare") and not getattr(event, "recurring", False)
+            movable = hasattr(calendar, "prepare") and not getattr(event, "recurring", False)
             for user_id, chat_id in targets.items():
                 if not await asyncio.to_thread(self._store.mark_reminded, user_id, key, now):
                     continue
@@ -547,6 +566,8 @@ class Scheduler:
                     later = (event.start + timedelta(minutes=POSTPONE_MINUTES)).astimezone(TZ)
                     arguments = {"event_id": event.public_id, "date": later.date().isoformat(),
                                  "start_time": f"{later:%H:%M}"}
+                    if connection_id is not None:
+                        arguments[CALENDAR_CONNECTION_KEY] = connection_id
                     token = await asyncio.to_thread(
                         self._store.store_postpone, user_id, chat_id, arguments, event.start.timestamp(), now
                     )
