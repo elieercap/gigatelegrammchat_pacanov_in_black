@@ -89,7 +89,7 @@ uv run --locked gigatelegrammchat-pacanov-in-black
 | `openrouter` (по умолчанию) | `OPENROUTER_API_KEY` | `google/gemini-2.5-flash-lite` | `qwen/qwen3-asr-1.7b` |
 | `gigachat` | `TEAM_KEY` | `ai-sage/GigaChat3-10B-A1.8B` | `GigaChat/GigaASR` |
 
-Для OCR через OpenRouter используется Gemini 2.5 Flash-Lite. Модели чата и распознавания речи можно поменять через `OPENROUTER_MODEL` и `OPENROUTER_TRANSCRIPTION_MODEL`. По умолчанию бот передаёт голосовые Telegram в формате OGG на Qwen3 ASR. Модель поддерживает русский язык. [Модель OpenRouter](https://openrouter.ai/qwen/qwen3-asr-1.7b), [языки Qwen3 ASR](https://github.com/QwenLM/Qwen3-ASR#supported-languages).
+Для OCR через OpenRouter используется Gemini 2.5 Flash-Lite. Модели чата и распознавания речи можно поменять через `OPENROUTER_MODEL` и `OPENROUTER_TRANSCRIPTION_MODEL`. По умолчанию бот передаёт голосовые Telegram в формате OGG на Qwen3 ASR. При ответе OpenRouter `402` расшифровку повторяет Gemini 2.5 Flash-Lite. [Модель OpenRouter](https://openrouter.ai/qwen/qwen3-asr-1.7b), [языки Qwen3 ASR](https://github.com/QwenLM/Qwen3-ASR#supported-languages).
 
 Бэкенд Сбера использует API конкурса `https://contest.ctai.dev/v1`. Добавьте ключ команды в локальный или серверный `.env` и задайте `LLM_PROVIDER=gigachat`. Чат-модель можно изменить через `GIGACHAT_MODEL`. Существующий `MODEL` читается, если `GIGACHAT_MODEL` не задана.
 

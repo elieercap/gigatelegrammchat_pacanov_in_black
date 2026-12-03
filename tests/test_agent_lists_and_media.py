@@ -197,3 +197,31 @@ class OCRBackendTests(IsolatedAsyncioTestCase):
             config = BackendConfig.from_env({"OPENROUTER_API_KEY": "demo", "OPENROUTER_MODEL": "text-only"})
             backend = LLMBackend(config, client)
             self.assertEqual(await backend.recognize_image(JPEG, "image/jpeg"), "Молоко")
+
+    async def test_openrouter_voice_falls_back_to_gemini_when_asr_returns_402(self) -> None:
+        audio = b"OggS"
+        endpoints = []
+
+        async def handler(request):
+            endpoints.append(request.url.path)
+            if request.url.path.endswith("/audio/transcriptions"):
+                return httpx.Response(402, json={"error": {"message": "Budget exceeded"}})
+            body = json.loads(request.content)
+            self.assertEqual(body["model"], "google/gemini-2.5-flash-lite")
+            self.assertEqual(body["messages"][-1]["content"][1]["input_audio"], {
+                "data": b64encode(audio).decode("ascii"), "format": "ogg",
+            })
+            return httpx.Response(200, json={
+                "id": "test", "object": "chat.completion", "created": 0,
+                "model": body["model"],
+                "choices": [{
+                    "index": 0, "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "Добавь задачу."},
+                }],
+            })
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            config = BackendConfig.from_env({"OPENROUTER_API_KEY": "demo"})
+            backend = LLMBackend(config, client)
+            self.assertEqual(await backend.transcribe(audio), "Добавь задачу.")
+        self.assertEqual(endpoints, ["/api/v1/audio/transcriptions", "/api/v1/chat/completions"])

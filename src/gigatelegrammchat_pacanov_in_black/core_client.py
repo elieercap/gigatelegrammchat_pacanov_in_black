@@ -87,9 +87,14 @@ class CoreClient:
         return result
 
     async def transcribe(self, audio: bytes) -> str:
-        result, _ = await self._request(
-            {"action": "transcribe", "audio": b64encode(audio).decode("ascii")}
-        )
+        try:
+            result, _ = await self._request(
+                {"action": "transcribe", "audio": b64encode(audio).decode("ascii")}
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 422:
+                raise CoreActionError(exc.response.json()["detail"]) from exc
+            raise
         return result
 
     async def delete_data(self, user_id: int, chat_id: int) -> str:

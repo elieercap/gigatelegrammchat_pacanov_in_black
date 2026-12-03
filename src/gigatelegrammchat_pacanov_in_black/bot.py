@@ -431,6 +431,9 @@ async def on_voice(m: Message, assistant: CoreClient) -> None:
                 raise ValueError("Telegram не вернул файл голосового сообщения")
             with data:
                 transcript = await assistant.transcribe(data.read())
+        except CoreActionError as exc:
+            await m.answer(str(exc))
+            return
         except Exception:
             logger.exception("Ошибка при скачивании или распознавании голосового сообщения")
             await m.answer("Не удалось распознать голосовое сообщение. Попробуй ещё раз.")

@@ -18,7 +18,7 @@ from .agent_protocol import (
     MAX_IMAGE_SIZE, MAX_ITEM_ID, MAX_ITEM_TITLE, MAX_LIST_PAGE, PROGRESS_MEDIA_TYPE,
     ListOperation, Progress, Stage,
 )
-from .backends import OCRUnavailable
+from .backends import IncompleteTranscription, OCRUnavailable
 from .conversation import ConversationService, TelegramAccessDenied
 from .list_service import ListInputError
 
@@ -180,7 +180,7 @@ async def perform_action(
                 result = await service.transcribe(decode_audio(payload.audio))
     except TelegramAccessDenied as exc:
         raise HTTPException(403, str(exc)) from None
-    except (ListInputError, OCRUnavailable) as exc:
+    except (ListInputError, OCRUnavailable, IncompleteTranscription) as exc:
         raise HTTPException(422, str(exc)) from None
     except (APITimeoutError, TimeoutError):
         logger.warning("Ассистент не ответил вовремя.")
