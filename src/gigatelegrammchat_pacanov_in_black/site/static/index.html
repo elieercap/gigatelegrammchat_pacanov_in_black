@@ -167,9 +167,13 @@
                     <input name="OPENROUTER_TRANSCRIPTION_MODEL" maxlength="512" placeholder="По умолчанию">
                   </label>
                 </fieldset>
-                <label class="field-label" id="telegram-token-field" hidden>Токен Telegram
-                  <input name="BOT_TOKEN" type="password" autocomplete="new-password" maxlength="512" aria-describedby="secret-help" disabled>
-                </label>
+                <div id="telegram-token-field" hidden>
+                  <label class="field-label" for="telegram-token">Токен Telegram</label>
+                  <div class="key-field">
+                    <input id="telegram-token" name="BOT_TOKEN" type="password" autocomplete="new-password" maxlength="512" aria-describedby="secret-help" readonly disabled>
+                    <button id="change-telegram-token" type="button" class="button">Изменить токен</button>
+                  </div>
+                </div>
               </fieldset>
               <p id="secret-help" class="field-help">Оставьте поле ключа пустым, чтобы сохранить текущее значение.</p>
               <div class="form-actions">

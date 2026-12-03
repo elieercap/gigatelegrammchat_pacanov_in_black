@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from aiogram import Bot
+from aiogram.exceptions import TelegramUnauthorizedError
+from aiogram.methods import GetWebhookInfo
 from aiogram.types import Message, Update
 
 from gigatelegrammchat_pacanov_in_black.bot import dp, home_keyboard, mail_keyboard
@@ -47,6 +49,40 @@ class TelegramRoleTests(IsolatedAsyncioTestCase):
 
     async def post_action(self, action: str, **fields: object) -> httpx.Response:
         return await self.client.post("/api/assistant", json={"action": action, **fields})
+
+    async def test_admin_rotates_telegram_token_only_after_verification(self) -> None:
+        old_token = "123:old_token"
+        new_token = "456:new_token"
+        self.runtime.env_path.write_text(
+            f"LLM_PROVIDER=openrouter\nOPENROUTER_API_KEY=test-key\nBOT_TOKEN={old_token}\n",
+            encoding="utf-8",
+        )
+        self.runtime.model_client = self.client
+        webhook_checks = [
+            TelegramUnauthorizedError(GetWebhookInfo(), "Unauthorized"),
+            SimpleNamespace(url="https://example.test/telegram"),
+            SimpleNamespace(url=""),
+        ]
+        with (
+            patch.object(Bot, "get_webhook_info", side_effect=webhook_checks) as check,
+            patch.object(self.runtime, "start_bot", new_callable=AsyncMock) as start,
+        ):
+            for expected_status in (400, 400, 200):
+                response = await self.client.post(
+                    "/api/settings",
+                    auth=("admin", "test-admin-password"),
+                    headers={"X-Admin-Request": "1"},
+                    json={"settings": {"BOT_TOKEN": new_token}},
+                )
+                self.assertEqual(response.status_code, expected_status, response.text)
+                self.assertNotIn(new_token, response.text)
+                if expected_status == 400:
+                    self.assertIn(old_token, self.runtime.env_path.read_text())
+                    start.assert_not_awaited()
+            self.assertEqual(check.await_count, 3)
+            start.assert_awaited_once()
+            self.assertEqual(start.await_args.args[0]["BOT_TOKEN"], new_token)
+            self.assertIn(new_token, self.runtime.env_path.read_text())
 
     async def test_mail_actions_require_private_chat_and_gmail_owner_even_in_demo(self) -> None:
         self.runtime.conversation = ConversationService(

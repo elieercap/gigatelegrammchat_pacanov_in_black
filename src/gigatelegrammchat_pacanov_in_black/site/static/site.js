@@ -6,6 +6,7 @@
   const provider = form.elements.LLM_PROVIDER;
   const providerFields = form.querySelectorAll("[data-provider]");
   const key = byId("team-key");
+  const telegramToken = byId("telegram-token");
   const botStatus = byId("bot-status");
   const botMessage = byId("bot-message");
   const sidebarCore = byId("core-status");
@@ -122,7 +123,7 @@
     coreInstance = data.core.instance;
     telegramEnabled = data.telegram_enabled;
     restartBotButton.hidden = !telegramEnabled;
-    byId("telegram-token-field").hidden = form.elements.BOT_TOKEN.disabled = !telegramEnabled;
+    byId("telegram-token-field").hidden = telegramToken.disabled = !telegramEnabled;
     const name = providerName(data.settings.LLM_PROVIDER);
     const activeProvider = byId("active-provider");
     activeProvider.dataset.tone = data.assistant_ready ? "good" : "warn";
@@ -223,6 +224,7 @@
       const data = await request("settings", { settings });
       for (const secret of secretNames) form.elements[secret].value = "";
       key.readOnly = true;
+      telegramToken.readOnly = true;
       edited = false;
       showStatus(data);
       feedback(output, "Настройки сохранены.");
@@ -279,6 +281,10 @@
   byId("change-team-key").addEventListener("click", () => {
     key.readOnly = false;
     key.focus();
+  });
+  byId("change-telegram-token").addEventListener("click", () => {
+    telegramToken.readOnly = false;
+    telegramToken.focus();
   });
   form.addEventListener("submit", (event) => {
     event.preventDefault();

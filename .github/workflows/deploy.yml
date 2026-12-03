@@ -166,7 +166,7 @@ jobs:
     env:
       DEPLOY_DIRECTORY: gigabot-dev
       DEPLOY_ENVIRONMENT: development
-      TELEGRAM_ENABLED: "false"
+      TELEGRAM_ENABLED: ${{ vars.TELEGRAM_ENABLED || 'false' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -248,7 +248,10 @@ jobs:
           if provider not in keys:
               sys.exit("::error::LLM_PROVIDER должен быть openrouter или gigachat.")
 
-          telegram_enabled = os.environ["TELEGRAM_ENABLED"] == "true"
+          telegram_mode = os.environ["TELEGRAM_ENABLED"].strip().lower()
+          if telegram_mode not in {"true", "false"}:
+              sys.exit("::error::TELEGRAM_ENABLED должен быть true или false.")
+          telegram_enabled = telegram_mode == "true"
           required_secrets = {"SITE_ADMIN_PASSWORD"}
           if telegram_enabled:
               required_secrets.update(("BOT_TOKEN", keys[provider]))

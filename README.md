@@ -332,7 +332,8 @@ docker compose run --rm --build gigabot python -m gigatelegrammchat_pacanov_in_b
 | `DEPLOY_KNOWN_HOSTS` | Секрет | Проверенная строка `known_hosts` для сервера |
 | `DEPLOY_USER` | Переменная | SSH-пользователь с доступом к Docker и Compose |
 | `SITE_ADMIN_PASSWORD` | Секрет | Пароль веб-админки для пользователя `admin`. Используйте печатные символы ASCII |
-| `BOT_TOKEN` | Секрет | Токен от @BotFather для `production`. В `development` Telegram отключён |
+| `BOT_TOKEN` | Секрет | Токен BotFather для окружения, в котором запущен Telegram. Для одновременной работы `development` и `production` задайте разные токены в этих окружениях |
+| `TELEGRAM_ENABLED` | Переменная | `true` включает Telegram в окружении `development`. По умолчанию в `development` работают админка и тестовые чаты, в `production` Telegram включён |
 | `OPENROUTER_API_KEY` | Секрет | Ключ API при `LLM_PROVIDER=openrouter` |
 | `TEAM_KEY` | Секрет | Ключ команды конкурса при `LLM_PROVIDER=gigachat` |
 | `LLM_PROVIDER` | Переменная | `gigachat` или `openrouter`. Если переменная не задана, используется одноимённый секрет или выбор по наличию ключей |
@@ -365,7 +366,9 @@ ssh-keygen -t ed25519 -f ~/.ssh/gigabot_actions -C gigabot-actions -N ''
 
 GitHub Actions формирует базовый `.env` из настроек окружения, включая ключи обоих бэкендов, если они заданы. Файл передаётся по SSH и сохраняется на сервере с правами `600` после успешного запуска. Сохранённые в веб-админке значения имеют приоритет над этим файлом и сохраняются при следующем деплое. Пароль админки берётся из секрета GitHub.
 
-Деплой `development` запускает ядро и админку в каталоге `~/gigabot-dev`. Ключ модели можно добавить после запуска. Деплой `production` в каталоге `~/gigabot` запускает также Telegram-бота. Чтобы открыть админку, узнайте порт в соответствующем каталоге на сервере и пробросьте его на свой компьютер по SSH.
+Деплой `development` запускает ядро и админку в каталоге `~/gigabot-dev`. Чтобы запустить там и Telegram, задайте `TELEGRAM_ENABLED=true` в переменных окружения GitHub `development` и выполните деплой из `dev`. Деплой `production` запускает Telegram в каталоге `~/gigabot`. Когда Telegram включён, токен можно заменить в админке в разделе **Бот → Изменить токен → Сохранить**. Приложение проверяет токен в Telegram перед сохранением и перезапускает бота после успешной проверки.
+
+Чтобы открыть админку через SSH, узнайте порт в соответствующем каталоге на сервере и пробросьте его на свой компьютер.
 
 На сервере `sber.mvt25.ru` HTTPS-блок nginx подключает [маршруты админки](deploy/harness-admin-location.conf) через `include /etc/nginx/conf.d/includes/harness-admin-location.conf;`. В этом блоке `$gigabot_upstream` указывает на `http://gigabot:8765`. После обновления файла проверьте конфигурацию командой `nginx -t` внутри контейнера nginx и перечитайте её командой `nginx -s reload`.
 
