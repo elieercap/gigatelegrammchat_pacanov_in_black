@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 from gigatelegrammchat_pacanov_in_black.agent_protocol import Stage
 from gigatelegrammchat_pacanov_in_black.alarms import (
     MAX_ALARMS_PER_USER,
+    POSTPONE_NAME,
     AlarmStore,
     Scheduler,
     SchedulerContext,
@@ -24,11 +25,13 @@ OWNER, GUEST, STRANGER = 101, 202, 303
 class FakeNotifier:
     def __init__(self) -> None:
         self.sent: list[tuple[int, str]] = []
+        self.buttons: list[list[list[dict]] | None] = []
         self.result: bool | None = True
 
-    async def send(self, chat_id: int, text: str) -> bool | None:
+    async def send(self, chat_id: int, text: str, buttons: list[list[dict]] | None = None) -> bool | None:
         if self.result:
             self.sent.append((chat_id, text))
+            self.buttons.append(buttons)
         return self.result
 
 
@@ -38,6 +41,11 @@ class FakeCalendar:
 
     async def upcoming(self, start: datetime, end: datetime) -> list[Event]:
         return [event for event in self.events if start <= event.start < end or event.all_day]
+
+
+class MovableCalendar(FakeCalendar):
+    async def prepare(self, name: str, arguments: dict) -> tuple[bool, str]:
+        return True, "preview"
 
 
 def event(event_id: str, minutes: int, title: str = "Созвон", calendar: str = "work", all_day: bool = False) -> Event:
@@ -184,3 +192,83 @@ class AlarmTests(IsolatedAsyncioTestCase):
         await scheduler.tick()
         await self.scheduler.tick()
         self.assertEqual(len(self.notifier.sent), 1)
+
+    async def test_alarm_message_has_snooze_button_and_snooze_rearms_once(self) -> None:
+        data, _ = await self.call("set_alarm", {"in_minutes": 5, "text": "Чайник"})
+        alarm_id = data["alarm_id"]
+        self.clock = (NOW + timedelta(minutes=5)).timestamp()
+        await self.scheduler.send_alarms(self.context(), self.clock)
+        self.assertEqual(self.notifier.buttons, [[[
+            {"text": "😴 Отложить на 10 мин", "callback_data": f"snooze:{alarm_id}"},
+        ]]])
+        self.assertIsNone(self.store.snooze(STRANGER, alarm_id, self.clock + 600), "чужой будильник")
+        snoozed = self.store.snooze(OWNER, alarm_id, self.clock + 600)
+        self.assertEqual((snoozed.id, snoozed.text), (alarm_id, "Чайник"))
+        self.assertIsNone(self.store.snooze(OWNER, alarm_id, self.clock + 900), "второе нажатие не создаёт копию")
+        await self.scheduler.send_alarms(self.context(), self.clock + 599)
+        self.assertEqual(len(self.notifier.sent), 1)
+        await self.scheduler.send_alarms(self.context(), self.clock + 600)
+        self.assertEqual([text for _, text in self.notifier.sent],
+                         ["⏰ Будильник: Чайник (09:05)", "⏰ Будильник: Чайник (09:15)"])
+
+    async def test_reminder_buttons_open_day_and_postpone(self) -> None:
+        self.calendar.events = [event("soon", 20, "Созвон")]
+        await self.scheduler.send_event_reminders(self.context(), self.clock)
+        self.assertEqual(self.notifier.buttons[-1], [[{"text": "📅 План на сегодня", "callback_data": "menu:today"}]])
+
+        self.calendar = MovableCalendar()
+        self.calendar.events = [event("other", 25, "Ужин", "family"), Event(
+            "work", "series", "Планёрка", NOW + timedelta(minutes=10), NOW + timedelta(minutes=25), False, True,
+        )]
+        context = SchedulerContext(
+            notifier=self.notifier, calendar=self.calendar, owner_id=OWNER, has_access=lambda user_id: True,
+            webapp_url="https://example.test/app",
+        )
+        await self.scheduler.send_event_reminders(context, self.clock + 60)
+        by_text = dict(zip((text for _, text in self.notifier.sent[1:]), self.notifier.buttons[1:]))
+        series = by_text["🔔 Через 9 мин: [Работа] «Планёрка», чт 03.12 09:10–09:25"]
+        self.assertEqual(series, [[{"text": "📱 Открыть «Мой день»", "web_app": {"url": "https://example.test/app"}}]],
+                         "повторяющееся событие не переносится кнопкой")
+        dinner = by_text["🔔 Через 24 мин: [Семья] «Ужин», чт 03.12 09:25–10:25"]
+        self.assertEqual(dinner[1][0]["text"], "⏩ Перенести на 15 мин")
+        token = dinner[1][0]["callback_data"].removeprefix("postpone:")
+        self.assertEqual(len(token), 36)
+        self.assertIsNone(self.repository.take_confirmation(token, GUEST, GUEST, self.clock), "токен чужой")
+        self.assertEqual(
+            self.repository.take_confirmation(token, OWNER, OWNER, self.clock),
+            (POSTPONE_NAME, {"event_id": "family:other", "date": "2026-12-03", "start_time": "09:40"}),
+        )
+
+    async def test_morning_digest_once_a_day_from_8(self) -> None:
+        built: list[int] = []
+
+        async def digest(user_id: int) -> str:
+            built.append(user_id)
+            return f"Сводка для {user_id}"
+
+        context = SchedulerContext(
+            notifier=self.notifier, calendar=self.calendar, owner_id=OWNER, has_access=lambda user_id: True,
+            digest=digest,
+        )
+        morning = datetime(2026, 12, 4, 7, 59, tzinfo=TZ).timestamp()
+        await self.scheduler.send_digests(context, morning)
+        self.assertEqual(self.notifier.sent, [], "до 8:00 сводки нет")
+        await self.scheduler.send_digests(context, morning + 60)
+        await self.scheduler.send_digests(context, morning + 120)
+        self.assertEqual(self.notifier.sent, [(OWNER, f"Сводка для {OWNER}")])
+        self.assertEqual(self.notifier.buttons, [[[{"text": "📅 План на сегодня", "callback_data": "menu:today"}]]])
+
+        self.store.set_digest(GUEST, GUEST, True)
+        self.store.set_digest(OWNER, OWNER, False)
+        self.notifier.result = None
+        await self.scheduler.send_digests(context, morning + 180)
+        self.notifier.result = True
+        await self.scheduler.send_digests(context, morning + 240)
+        self.assertEqual(self.notifier.sent[1:], [(GUEST, f"Сводка для {GUEST}")], "повтор после сбоя, один раз")
+        next_day = datetime(2026, 12, 5, 8, 30, tzinfo=TZ).timestamp()
+        await self.scheduler.send_digests(context, next_day)
+        self.assertEqual([chat for chat, _ in self.notifier.sent], [OWNER, GUEST, GUEST])
+        await self.scheduler.send_digests(context, datetime(2026, 12, 6, 11, 0, tzinfo=TZ).timestamp())
+        self.assertEqual(len(self.notifier.sent), 3, "после 11:00 вчерашнюю сводку не догоняем")
+        self.repository.delete_user(GUEST)
+        self.assertEqual(self.store.digest_settings(), {OWNER: (OWNER, False)})

@@ -158,6 +158,13 @@ class AssistantService:
     def calendar(self) -> object | None:
         return self._calendar
 
+    async def unread_overview(self, limit: int = 3) -> dict | None:
+        """Число и последние непрочитанные письма без вызова модели; None, если почты нет."""
+        if self._mail is None:
+            return None
+        result = await self._mail.call_tool("get_unread_emails", {"limit": limit})
+        return result["structuredContent"]
+
     async def unread_mail(self, limit: int, *, important: bool = False) -> str:
         if self._mail is None:
             return "Почта ещё не подключена. Для подключения обратись к администратору бота."

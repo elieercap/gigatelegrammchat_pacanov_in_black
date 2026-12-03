@@ -4,6 +4,7 @@ import base64
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import time
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
@@ -224,6 +225,68 @@ class PersonalToolsAgentTests(IsolatedAsyncioTestCase):
             self.runtime.configure_assistant({**values, "YANDEX_CALDAV_PASSWORD": ""})
         self.assertIsNone(self.runtime.conversation.assistant._calendar)
         self.assertTrue(any("Яндекс Календарь выключен" in line for line in logs.output))
+
+    async def test_postpone_button_shows_preview_and_needs_confirmation(self) -> None:
+        conversation = self.conversation(alarms=True)
+        store = self.runtime.alarm_store
+        arguments = {"event_id": "work:w1", "date": "2026-12-03", "start_time": "10:15"}
+        token = store.store_postpone(OWNER, OWNER, arguments, time() + 3600, time())
+        self.assertEqual(
+            await conversation.postpone_event(token, GUEST, GUEST),
+            {"result": "Кнопка больше недоступна. Попроси перенести событие сообщением."},
+        )
+        reply = await conversation.postpone_event(token, OWNER, OWNER)
+        self.assertEqual(
+            reply["result"],
+            "Перенести событие [Работа] «Созвон»?\n\nБыло: чт 03.12 10:00–11:00\nСтанет: чт 03.12 10:15–11:15",
+        )
+        self.assertFalse(self.google.requests("PATCH"), "без подтверждения календарь не меняется")
+        again = await conversation.postpone_event(token, OWNER, OWNER)
+        self.assertNotIn("confirmation_id", again, "кнопка одноразовая")
+        result = await conversation.resolve("confirm", reply["confirmation_id"], OWNER, OWNER)
+        self.assertEqual(result, "Событие перенесено: [Работа] «Созвон», чт 03.12 10:15–11:15.")
+        body = self.google.requests("PATCH")[0][2]["json"]
+        self.assertEqual(body["start"]["dateTime"], "2026-12-03T10:15:00+09:00")
+        self.assertEqual(body["end"]["dateTime"], "2026-12-03T11:15:00+09:00")
+        self.assertEqual(
+            await conversation.resolve("confirm", token, OWNER, OWNER),
+            "Подтверждение недоступно или уже обработано.",
+            "токен кнопки нельзя подтвердить напрямую, минуя показ изменения",
+        )
+
+    async def test_snooze_and_morning_digest(self) -> None:
+        conversation = self.conversation(alarms=True)
+        store = self.runtime.alarm_store
+        alarm_id = store.add_alarm(OWNER, OWNER, time() - 1, "Чайник")
+        store.claim_due(time())
+        self.assertTrue((await conversation.snooze_alarm(OWNER, OWNER, alarm_id)).startswith(
+            "😴 Отложил «Чайник»: напомню в "
+        ))
+        self.assertEqual(
+            await conversation.snooze_alarm(OWNER, OWNER, alarm_id), "Этот будильник уже отложен или удалён."
+        )
+
+        await conversation.lists.change("todo", OWNER, "add", title="Слайды к защите")
+        text = await conversation.morning_digest(OWNER, NOW)
+        self.assertEqual(text.splitlines()[0], "🌅 Доброе утро! Сегодня чт 03.12.")
+        self.assertIn("• 10:00–11:00 [Работа] Созвон", text)
+        self.assertIn("• 18:30–20:00 [Семья] Ужин", text)
+        self.assertIn("• Слайды к защите", text)
+        self.assertIn("✉️ Непрочитанных писем: 3", text)
+        self.assertNotIn(SECRET_TAIL, text)
+        self.backend.chat.assert_not_awaited()
+        self.backend.complete.assert_not_awaited()
+        guest = await conversation.morning_digest(GUEST, NOW)
+        self.assertNotIn("Созвон", guest, "без доступа календарь не попадает в сводку")
+        self.assertNotIn("✉️", guest)
+
+        reply = await conversation.digest(OWNER, OWNER)
+        self.assertTrue(reply["digest_enabled"], "владелец получает сводку по умолчанию")
+        self.assertEqual(
+            await conversation.digest(OWNER, OWNER, False),
+            {"result": "Утренняя сводка выключена.", "digest_enabled": False},
+        )
+        self.assertFalse((await conversation.digest(OWNER, OWNER))["digest_enabled"])
 
     async def test_alarm_via_agent_and_reminder_tool_access(self) -> None:
         seen = {}

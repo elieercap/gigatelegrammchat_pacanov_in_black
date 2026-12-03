@@ -31,3 +31,25 @@ class Stage(StrEnum):
 
 
 Progress = Callable[[Stage], None]
+
+# Кнопки в сообщениях, которые ядро отправляет само (будильники, напоминания, утренняя
+# сводка). Формат совпадает с CallbackData Telegram-воркера: «префикс:значение».
+SNOOZE_MINUTES = 10
+POSTPONE_MINUTES = 15
+TOKEN_PATTERN = r"^[A-Za-z0-9_-]{36}$"
+OPEN_TODAY_CALLBACK = "menu:today"
+
+
+def snooze_callback(alarm_id: int) -> str:
+    return f"snooze:{alarm_id}"
+
+
+def postpone_callback(token: str) -> str:
+    return f"postpone:{token}"
+
+
+def open_day_button(webapp_url: str) -> dict[str, object]:
+    """Кнопка «Мой день»: мини-приложение, а без него — план на сегодня в чате."""
+    if webapp_url:
+        return {"text": "📱 Открыть «Мой день»", "web_app": {"url": webapp_url}}
+    return {"text": "📅 План на сегодня", "callback_data": OPEN_TODAY_CALLBACK}

@@ -115,6 +115,27 @@ class CoreClient:
         })
         return result
 
+    async def snooze_alarm(self, alarm_id: int, user_id: int, chat_id: int) -> str:
+        result, _ = await self._request({
+            "action": "snooze_alarm", "alarm_id": alarm_id, "user_id": user_id, "chat_id": chat_id,
+        })
+        return result
+
+    async def postpone_event(self, token: str, user_id: int, chat_id: int) -> AgentReply:
+        result, confirmation_id = await self._request({
+            "action": "postpone_event", "token": token, "user_id": user_id, "chat_id": chat_id,
+        })
+        return AgentReply(result, confirmation_id)
+
+    async def digest(self, user_id: int, chat_id: int, enabled: bool | None = None) -> tuple[str, bool]:
+        payload: dict[str, str | int | bool] = {"action": "digest", "user_id": user_id, "chat_id": chat_id}
+        if enabled is not None:
+            payload["enabled"] = enabled
+        data = await self._request_data(payload)
+        if not isinstance(data.get("digest_enabled"), bool):
+            raise TypeError("Некорректный ответ ядра")
+        return str(data["result"]), bool(data["digest_enabled"])
+
     async def transcribe(self, audio: bytes, user_id: int | None = None) -> str:
         payload: dict[str, str | int] = {"action": "transcribe", "audio": b64encode(audio).decode("ascii")}
         if user_id is not None:
