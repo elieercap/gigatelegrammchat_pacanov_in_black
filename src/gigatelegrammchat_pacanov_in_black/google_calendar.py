@@ -389,6 +389,14 @@ class GoogleCalendarTools:
             raise MCPError("Календари недоступны.")
         return data
 
+    async def upcoming(self, start: datetime, end: datetime) -> list[Event]:
+        """События всех подключённых календарей в интервале, для напоминаний планировщика."""
+        results = await asyncio.gather(
+            *(self._list(key, start, end) for key in self.calendars), return_exceptions=True
+        )
+        events = [event for result in results if not isinstance(result, BaseException) for event in result]
+        return sorted(events, key=lambda item: (item.start, item.calendar, item.title))
+
     async def _list(self, key: str, start: datetime, end: datetime) -> list[Event]:
         payload = await self._api("GET", f"/calendars/{quote(self.calendars[key], safe='')}/events", params={
             "timeMin": start.isoformat(), "timeMax": end.isoformat(),

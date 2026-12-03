@@ -44,6 +44,7 @@ class PersonalToolsAgentTests(IsolatedAsyncioTestCase):
         directory = Path(self.enterContext(TemporaryDirectory()))
         self.runtime = CoreRuntime(directory / ".env", directory / "test.sqlite3")
         self.runtime.repository.initialize()
+        self.runtime.alarm_store.initialize()
         FakeIMAP.instances.clear()
         FakeIMAP.login_error = False
         self.enterContext(patch("imaplib.IMAP4_SSL", FakeIMAP))
@@ -62,9 +63,10 @@ class PersonalToolsAgentTests(IsolatedAsyncioTestCase):
         self.assistant = AssistantService(self.backend, calendar, mail)
         self.stages: list[Stage] = []
 
-    def conversation(self, *, demo_access: bool = False) -> ConversationService:
+    def conversation(self, *, demo_access: bool = False, alarms: bool = False) -> ConversationService:
         return ConversationService(
-            self.assistant, self.runtime.repository, OWNER, demo_access=demo_access
+            self.assistant, self.runtime.repository, OWNER, demo_access=demo_access,
+            alarms=self.runtime.alarm_store if alarms else None,
         )
 
     def offered_tools(self, call_index: int = 0) -> set[str]:
@@ -183,3 +185,45 @@ class PersonalToolsAgentTests(IsolatedAsyncioTestCase):
             self.runtime.configure_assistant({**values, "ASSISTANT_DEMO_ACCESS": "", "MAIL_IMAP_PASSWORD": ""})
         self.assertIsNone(self.runtime.conversation.assistant._mail)
         self.assertTrue(any("никому не доступны" in line for line in logs.output))
+
+    async def test_alarm_via_agent_and_reminder_tool_access(self) -> None:
+        seen = {}
+
+        async def chat(messages, tools=None):
+            if len(messages) == 2:
+                seen["tools"] = {tool["function"]["name"] for tool in tools}
+                return tool_call("set_alarm", {"in_minutes": 5, "text": "Выключить чайник"})
+            seen["tool"] = json.loads(messages[-1]["content"])
+            return final("Поставил будильник.")
+
+        self.backend.chat.side_effect = chat
+        conversation = self.conversation(alarms=True)
+        reply = await conversation.answer("Поставь будильник через 5 минут", OWNER, OWNER, progress=self.stages.append)
+        self.assertEqual(reply, {"result": "Поставил будильник."})
+        self.assertIn(Stage.ALARM, self.stages)
+        self.assertTrue({"set_alarm", "get_alarms", "cancel_alarm", "set_event_reminders"} <= seen["tools"])
+        self.assertTrue(seen["tool"]["ok"])
+        alarms = self.runtime.alarm_store.list_alarms(OWNER)
+        self.assertEqual([alarm.text for alarm in alarms], ["Выключить чайник"])
+
+        guest_tools = {item["name"] for item in conversation.user_tools(GUEST).descriptors}
+        self.assertIn("set_alarm", guest_tools)
+        self.assertNotIn("set_event_reminders", guest_tools)
+        self.assertIn("set_event_reminders", {
+            item["name"] for item in self.conversation(demo_access=True, alarms=True).user_tools(GUEST).descriptors
+        })
+
+    async def test_scheduler_context_uses_configured_owner_and_notifier(self) -> None:
+        self.runtime.model_client = await self.enterAsyncContext(httpx.AsyncClient())
+        self.runtime.configure_assistant({
+            "LLM_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "test-key",
+            "BOT_TOKEN": "123456:test-token", "ASSISTANT_OWNER_ID": str(OWNER),
+            "GOOGLE_SERVICE_ACCOUNT_JSON": base64.b64encode(json.dumps(ACCOUNT).encode()).decode(),
+            "GOOGLE_CALENDAR_WORK_ID": WORK_ID, "GOOGLE_CALENDAR_FAMILY_ID": FAMILY_ID,
+        })
+        context = self.runtime.scheduler_context()
+        self.assertIsNotNone(context.notifier)
+        self.assertEqual(context.owner_id, OWNER)
+        self.assertTrue(hasattr(context.calendar, "upcoming"))
+        self.assertTrue(context.has_access(OWNER))
+        self.assertFalse(context.has_access(GUEST))

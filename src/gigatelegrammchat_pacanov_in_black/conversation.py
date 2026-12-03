@@ -11,6 +11,7 @@ from time import time
 from openai import APIError
 from openai.types.chat import ChatCompletionMessageParam
 
+from .alarms import AlarmStore, UserAlarmTools, UserToolset
 from .agent_protocol import REPLY_BUTTON_TOOL, ListKind, ListOperation, Progress, Stage
 from .assistant import AssistantService, CalendarProposal, ReplyButtons
 from .calendar_mcp import MCPError
@@ -42,6 +43,7 @@ class ConversationService:
         admin_ids: frozenset[int] = frozenset(),
         user_locks: tuple[asyncio.Lock, ...] | None = None,
         demo_access: bool = False,
+        alarms: AlarmStore | None = None,
     ):
         self.assistant = assistant
         self.repository = repository
@@ -49,6 +51,7 @@ class ConversationService:
         self.owner_id = owner_id
         # Демо-режим для жюри: календари и почта демо-аккаунта доступны всем в личном чате.
         self.demo_access = demo_access
+        self.alarms = alarms
         self.admin_ids = admin_ids
         self.user_locks = user_locks or tuple(asyncio.Lock() for _ in range(64))
         self.confirmation_prefix = secrets.token_urlsafe(9)
@@ -56,6 +59,16 @@ class ConversationService:
     def has_personal_access(self, user_id: int) -> bool:
         """Календари и почта владельца: только владельцу или всем в демо-режиме."""
         return self.demo_access or (self.owner_id is not None and user_id == self.owner_id)
+
+    def user_tools(self, user_id: int) -> UserListTools | UserToolset:
+        """Списки пользователя, а при подключённом планировщике ещё и будильники."""
+        lists = UserListTools(self.lists, user_id)
+        if self.alarms is None:
+            return lists
+        calendar = getattr(self.assistant, "calendar", None)
+        reminders = self.has_personal_access(user_id) and hasattr(calendar, "upcoming")
+        # В личном чате Telegram chat_id совпадает с user_id.
+        return UserToolset(lists, UserAlarmTools(self.alarms, user_id, user_id, reminders=reminders))
 
     def lock_for(self, user_id: int) -> asyncio.Lock:
         return self.user_locks[user_id % len(self.user_locks)]
@@ -118,7 +131,7 @@ class ConversationService:
         history = _recent_history(context.recent)
         allow_calendar = self.has_personal_access(user_id)
         result, proposal = await self.assistant.respond(
-            text, lists=UserListTools(self.lists, user_id), allow_calendar=allow_calendar,
+            text, lists=self.user_tools(user_id), allow_calendar=allow_calendar,
             history=history, memory=memory, progress=progress,
         )
         response: dict[str, object] = {"result": result}

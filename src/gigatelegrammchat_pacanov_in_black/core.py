@@ -19,6 +19,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .alarms import AlarmStore, Scheduler, SchedulerContext, TelegramNotifier
 from .assistant import AssistantService
 from .assistant_router import ASSISTANT_PATH, create_assistant_router
 from .backends import BackendConfig, LLMBackend
@@ -58,16 +59,21 @@ class CoreRuntime:
             database_path or self.env_path.parent / ".data" / "assistant.sqlite3"
         )
         self.conversation: ConversationService | None = None
+        self.alarm_store = AlarmStore(self.repository)
+        self.notifier: TelegramNotifier | None = None
+        self.scheduler = Scheduler(self.alarm_store, self.scheduler_context)
         self.user_locks = tuple(asyncio.Lock() for _ in range(64))
         self.settings_lock = asyncio.Lock()
 
     @asynccontextmanager
     async def lifespan(self, _app: FastAPI):
         await asyncio.to_thread(self.repository.initialize)
+        await asyncio.to_thread(self.alarm_store.initialize)
         async with httpx.AsyncClient() as client:
             self.model_client = client
             app_logger.addHandler(self.journal)
             maintenance = asyncio.create_task(self.clean_expired_data())
+            scheduler = asyncio.create_task(self.scheduler.run())
             try:
                 try:
                     values = await asyncio.to_thread(read_settings, self.env_path)
@@ -82,14 +88,28 @@ class CoreRuntime:
                 yield
             finally:
                 maintenance.cancel()
+                scheduler.cancel()
                 try:
                     with suppress(asyncio.CancelledError):
                         await maintenance
+                    with suppress(asyncio.CancelledError):
+                        await scheduler
                 finally:
                     try:
                         await self.bot.stop()
                     finally:
                         app_logger.removeHandler(self.journal)
+
+    def scheduler_context(self) -> SchedulerContext | None:
+        conversation = self.conversation
+        if conversation is None:
+            return None
+        return SchedulerContext(
+            notifier=self.notifier,
+            calendar=getattr(conversation.assistant, "calendar", None),
+            owner_id=conversation.owner_id,
+            has_access=conversation.has_personal_access,
+        )
 
     async def clean_expired_data(self) -> None:
         while True:
@@ -129,8 +149,10 @@ class CoreRuntime:
         assistant = AssistantService(LLMBackend(config, http_client=self.model_client), calendar, mail)
         self.conversation = ConversationService(
             assistant, self.repository, owner_id, admin_ids=admin_ids, user_locks=self.user_locks,
-            demo_access=demo_access,
+            demo_access=demo_access, alarms=self.alarm_store,
         )
+        bot_token = values.get("BOT_TOKEN", "").strip()
+        self.notifier = TelegramNotifier(bot_token, self.model_client) if bot_token else None
         logger.info("Провайдер модели настроен (%s).", config.provider)
 
     def configure_personal_tools(

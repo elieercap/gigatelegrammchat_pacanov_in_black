@@ -36,6 +36,7 @@ _STAGE_LABELS = {
     Stage.CALENDAR: "Проверяю календарь",
     Stage.REPLY_OPTIONS: "Готовлю варианты ответа",
     Stage.MAIL: "Проверяю почту",
+    Stage.ALARM: "Работаю с будильниками",
 }
 # Быстрые команды из ТЗ отправляют ассистенту готовый запрос.
 _QUICK_REQUESTS = {
@@ -45,6 +46,8 @@ _QUICK_REQUESTS = {
     ),
     "week": "Какие у меня события на ближайшую неделю в рабочем и семейном календарях?",
     "mail": "Какие у меня непрочитанные письма? Кратко: от кого и о чём, отдельно отметь важное.",
+    "alarms": "Покажи мои активные будильники.",
+    "reminders": "Включи напоминания за 30 минут до событий моих календарей.",
 }
 _LIST_LABELS = {"todo": "Список задач", "shopping": "Список покупок"}
 _IMAGE_MIME_TYPES = {"image/jpeg", "image/png", "image/webp"}
@@ -423,6 +426,8 @@ async def cmd_help(m: Message) -> None:
     if m.chat.type == ChatType.PRIVATE:
         text += "\n/today — события и дела на сегодня.\n/week — события на неделю."
         text += "\n/mail — непрочитанные письма."
+        text += "\n/alarms — мои будильники. Поставить: «Поставь будильник на 7:00» или «через 5 минут»."
+        text += "\n/reminders — напоминания за 30 минут до событий календаря."
         text += "\n/todo — список задач.\n/todo add <название> — добавить задачу."
         text += "\n/shopping — покупки.\n/shopping add <название> — добавить покупку."
         text += "\nК фото можно добавить подпись, например «Добавь это в список покупок»."
@@ -611,6 +616,8 @@ async def run_bot() -> None:
                      BotCommand(command="today", description="План на сегодня"),
                      BotCommand(command="week", description="События на неделю"),
                      BotCommand(command="mail", description="Непрочитанные письма"),
+                     BotCommand(command="alarms", description="Мои будильники"),
+                     BotCommand(command="reminders", description="Напоминания о событиях"),
                      BotCommand(command="version", description="Версия бота"),
                      BotCommand(command="todo", description="Список задач"),
                      BotCommand(command="shopping", description="Список покупок"),

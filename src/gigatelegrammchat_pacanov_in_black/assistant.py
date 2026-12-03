@@ -151,6 +151,10 @@ class AssistantService:
         # Почта, как и календарь, принадлежит владельцу: доступ открывает тот же флаг allow_calendar.
         self._mail = mail
 
+    @property
+    def calendar(self) -> object | None:
+        return self._calendar
+
     async def answer(self, text: str) -> str:
         return await self._backend.complete(_system_prompt(), text)
 

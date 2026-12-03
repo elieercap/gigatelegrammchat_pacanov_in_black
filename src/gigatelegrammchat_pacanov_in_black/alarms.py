@@ -1,0 +1,459 @@
+"""Будильники и напоминания о событиях календаря (ТЗ 2.5).
+
+- ``AlarmStore`` хранит будильники, подписки на напоминания и отметки об отправке
+  в той же SQLite, что и остальные данные: текст и chat_id зашифрованы, ID
+  пользователя заменён HMAC, записи удаляются вместе с пользователем.
+- ``UserAlarmTools`` — инструменты агента set_alarm, get_alarms, cancel_alarm и
+  set_event_reminders с интерфейсом списков (descriptors / stage / call).
+- ``Scheduler`` — фоновая задача ядра: отправляет сработавшие будильники и
+  напоминания за 30 минут до событий через Telegram Bot API без повторов.
+"""
+
+import asyncio
+import hmac
+import json
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
+from time import time as unix_time
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from .agent_protocol import Stage
+from .repository import SQLiteRepository
+
+TZ = ZoneInfo("Asia/Yakutsk")
+WEEKDAYS_SHORT = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
+REMINDER_MINUTES = 30
+MAX_ALARMS_PER_USER = 20
+MAX_ALARM_TEXT = 200
+TICK_SECONDS = 15
+REMINDER_CHECK_SECONDS = 60
+RETRY_WINDOW_SECONDS = 600
+logger = logging.getLogger(__name__)
+
+
+def when_text(moment: datetime) -> str:
+    local = moment.astimezone(TZ)
+    return f"{WEEKDAYS_SHORT[local.weekday()]} {local:%d.%m} {local:%H:%M}"
+
+
+@dataclass(frozen=True)
+class Alarm:
+    id: int
+    fire_at: float
+    text: str
+
+    def as_dict(self) -> dict[str, object]:
+        return {"alarm_id": self.id, "when": when_text(datetime.fromtimestamp(self.fire_at, TZ)), "text": self.text}
+
+
+@dataclass(frozen=True)
+class DueAlarm:
+    id: int
+    chat_id: int
+    text: str
+    fire_at: float
+
+
+class AlarmLimitError(ValueError):
+    """У пользователя слишком много активных будильников."""
+
+
+class AlarmStore:
+    """Таблицы будильников и напоминаний поверх шифрования SQLiteRepository."""
+
+    def __init__(self, repository: SQLiteRepository) -> None:
+        # Используем соединение, шифр и HMAC репозитория, чтобы данные жили по тем же правилам.
+        self.repository = repository
+
+    def initialize(self) -> None:
+        with self.repository._connection() as connection:
+            connection.executescript("""
+                CREATE TABLE IF NOT EXISTS alarms (
+                    id INTEGER PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    fire_at REAL NOT NULL,
+                    payload BLOB NOT NULL,
+                    sent_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS alarms_due ON alarms(fire_at) WHERE sent_at IS NULL;
+                CREATE INDEX IF NOT EXISTS alarms_user ON alarms(user_id, fire_at);
+                CREATE TABLE IF NOT EXISTS reminder_subscriptions (
+                    user_id TEXT NOT NULL PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    payload BLOB NOT NULL,
+                    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
+                );
+                CREATE TABLE IF NOT EXISTS sent_event_reminders (
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    event_key TEXT NOT NULL,
+                    sent_at REAL NOT NULL,
+                    PRIMARY KEY (user_id, event_key)
+                );
+            """)
+
+    # Будильники ---------------------------------------------------------------
+
+    def add_alarm(self, user_id: int, chat_id: int, fire_at: float, text: str) -> int:
+        owner = self.repository._user_scope(user_id)
+        payload = self.repository._encrypt({"chat_id": chat_id, "text": text})
+        with self.repository._connection() as connection:
+            connection.execute("INSERT OR IGNORE INTO users (id) VALUES (?)", (owner,))
+            (active,) = connection.execute(
+                "SELECT COUNT(*) FROM alarms WHERE user_id = ? AND sent_at IS NULL", (owner,)
+            ).fetchone()
+            if active >= MAX_ALARMS_PER_USER:
+                raise AlarmLimitError(f"Можно держать не больше {MAX_ALARMS_PER_USER} будильников.")
+            cursor = connection.execute(
+                "INSERT INTO alarms (user_id, fire_at, payload) VALUES (?, ?, ?)", (owner, fire_at, payload)
+            )
+            return int(cursor.lastrowid)
+
+    def list_alarms(self, user_id: int) -> list[Alarm]:
+        owner = self.repository._user_scope(user_id)
+        with self.repository._connection() as connection:
+            rows = connection.execute(
+                "SELECT id, fire_at, payload FROM alarms WHERE user_id = ? AND sent_at IS NULL ORDER BY fire_at, id",
+                (owner,),
+            ).fetchall()
+        return [Alarm(row_id, fire_at, self.repository._decrypt(payload)["text"]) for row_id, fire_at, payload in rows]
+
+    def cancel_alarm(self, user_id: int, alarm_id: int) -> Alarm | None:
+        owner = self.repository._user_scope(user_id)
+        with self.repository._connection() as connection:
+            row = connection.execute(
+                "DELETE FROM alarms WHERE id = ? AND user_id = ? AND sent_at IS NULL RETURNING id, fire_at, payload",
+                (alarm_id, owner),
+            ).fetchone()
+        if row is None:
+            return None
+        return Alarm(row[0], row[1], self.repository._decrypt(row[2])["text"])
+
+    def claim_due(self, now: float) -> list[DueAlarm]:
+        """Отмечает сработавшие будильники отправленными до отправки, чтобы не было повторов."""
+        with self.repository._connection() as connection:
+            rows = connection.execute(
+                "UPDATE alarms SET sent_at = ? WHERE sent_at IS NULL AND fire_at <= ? "
+                "RETURNING id, fire_at, payload",
+                (now, now),
+            ).fetchall()
+        due = []
+        for row_id, fire_at, payload in rows:
+            data = self.repository._decrypt(payload)
+            due.append(DueAlarm(row_id, int(data["chat_id"]), data["text"], fire_at))
+        return sorted(due, key=lambda alarm: (alarm.fire_at, alarm.id))
+
+    def release(self, alarm_id: int) -> None:
+        with self.repository._connection() as connection:
+            connection.execute("UPDATE alarms SET sent_at = NULL WHERE id = ?", (alarm_id,))
+
+    # Напоминания о событиях -----------------------------------------------------
+
+    def set_reminders(self, user_id: int, chat_id: int, enabled: bool) -> None:
+        owner = self.repository._user_scope(user_id)
+        payload = self.repository._encrypt({"user_id": user_id, "chat_id": chat_id})
+        with self.repository._connection() as connection:
+            connection.execute("INSERT OR IGNORE INTO users (id) VALUES (?)", (owner,))
+            connection.execute(
+                """INSERT INTO reminder_subscriptions (user_id, payload, enabled) VALUES (?, ?, ?)
+                   ON CONFLICT(user_id) DO UPDATE SET payload = excluded.payload, enabled = excluded.enabled""",
+                (owner, payload, int(enabled)),
+            )
+
+    def reminder_settings(self) -> dict[int, tuple[int, bool]]:
+        """Явные настройки напоминаний: user_id -> (chat_id, включены)."""
+        with self.repository._connection() as connection:
+            rows = connection.execute("SELECT payload, enabled FROM reminder_subscriptions").fetchall()
+        settings = {}
+        for payload, enabled in rows:
+            data = self.repository._decrypt(payload)
+            settings[int(data["user_id"])] = (int(data["chat_id"]), bool(enabled))
+        return settings
+
+    def event_key(self, event_id: str, start: datetime) -> str:
+        message = f"event:{event_id}:{start.isoformat()}".encode()
+        return hmac.digest(self.repository._scope_key, message, "sha256").hex()
+
+    def mark_reminded(self, user_id: int, event_key: str, now: float) -> bool:
+        owner = self.repository._user_scope(user_id)
+        with self.repository._connection() as connection:
+            connection.execute("INSERT OR IGNORE INTO users (id) VALUES (?)", (owner,))
+            cursor = connection.execute(
+                "INSERT OR IGNORE INTO sent_event_reminders (user_id, event_key, sent_at) VALUES (?, ?, ?)",
+                (owner, event_key, now),
+            )
+            return cursor.rowcount == 1
+
+    def unmark_reminded(self, user_id: int, event_key: str) -> None:
+        owner = self.repository._user_scope(user_id)
+        with self.repository._connection() as connection:
+            connection.execute(
+                "DELETE FROM sent_event_reminders WHERE user_id = ? AND event_key = ?", (owner, event_key)
+            )
+
+    def purge(self, now: float) -> None:
+        with self.repository._connection() as connection:
+            connection.execute("DELETE FROM alarms WHERE sent_at IS NOT NULL AND sent_at < ?", (now - 7 * 86400,))
+            connection.execute("DELETE FROM sent_event_reminders WHERE sent_at < ?", (now - 3 * 86400,))
+
+
+# Инструменты агента -----------------------------------------------------------
+
+_DATE_RE = r"^\d{4}-\d{2}-\d{2}$"
+_TIME_RE = r"^([01]\d|2[0-3]):[0-5]\d$"
+
+
+class UserAlarmTools:
+    """Будильники пользователя и подписка на напоминания о событиях."""
+
+    def __init__(
+        self, store: AlarmStore, user_id: int, chat_id: int, *, reminders: bool,
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._store = store
+        self._user_id = user_id
+        self._chat_id = chat_id
+        self._reminders = reminders
+        self._now = now or (lambda: datetime.now(TZ))
+
+    @property
+    def descriptors(self) -> list[dict]:
+        tools = [
+            {
+                "name": "set_alarm",
+                "description": (
+                    "Поставить будильник: бот пришлёт сообщение в назначенное время. Укажи time (HH:MM "
+                    "по Якутску, если date не указана — ближайшее такое время) или in_minutes "
+                    "(«через N минут»). text — необязательная подпись."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "time": {"type": "string", "pattern": _TIME_RE},
+                        "date": {"type": "string", "pattern": _DATE_RE},
+                        "in_minutes": {"type": "integer", "minimum": 1, "maximum": 10080},
+                        "text": {"type": "string", "maxLength": MAX_ALARM_TEXT},
+                    },
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "get_alarms",
+                "description": "Показать активные будильники пользователя с их номерами.",
+                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+            },
+            {
+                "name": "cancel_alarm",
+                "description": "Отменить будильник по номеру alarm_id из get_alarms или set_alarm.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"alarm_id": {"type": "integer", "minimum": 1}},
+                    "required": ["alarm_id"],
+                    "additionalProperties": False,
+                },
+            },
+        ]
+        if self._reminders:
+            tools.append({
+                "name": "set_event_reminders",
+                "description": (
+                    f"Включить или выключить напоминания за {REMINDER_MINUTES} минут до событий "
+                    "рабочего и семейного календарей."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"enabled": {"type": "boolean"}},
+                    "required": ["enabled"],
+                    "additionalProperties": False,
+                },
+            })
+        return tools
+
+    def stage(self, name: str) -> Stage:
+        return Stage.ALARM
+
+    def _fire_time(self, arguments: dict) -> datetime:
+        now = self._now().astimezone(TZ)
+        if arguments.get("in_minutes"):
+            return now + timedelta(minutes=int(arguments["in_minutes"]))
+        if not arguments.get("time"):
+            raise ValueError("Укажи время будильника (time) или через сколько минут (in_minutes).")
+        hours, minutes = map(int, arguments["time"].split(":"))
+        if arguments.get("date"):
+            try:
+                day = date.fromisoformat(arguments["date"])
+            except ValueError:
+                raise ValueError("Укажи дату в формате YYYY-MM-DD.") from None
+            moment = datetime.combine(day, time(hours, minutes), TZ)
+            if moment <= now:
+                raise ValueError(f"Время {when_text(moment)} уже прошло. Уточни у пользователя дату.")
+            return moment
+        moment = datetime.combine(now.date(), time(hours, minutes), TZ)
+        return moment if moment > now else moment + timedelta(days=1)
+
+    async def call(self, name: str, arguments: dict) -> tuple[str, str]:
+        try:
+            if name == "set_alarm":
+                moment = self._fire_time(arguments)
+                text = " ".join(str(arguments.get("text") or "").split())[:MAX_ALARM_TEXT] or "Будильник"
+                alarm_id = await asyncio.to_thread(
+                    self._store.add_alarm, self._user_id, self._chat_id, moment.timestamp(), text
+                )
+                result = {"ok": True, "alarm_id": alarm_id, "when": when_text(moment), "text": text}
+                return _json(result), f"⏰ Будильник #{alarm_id} поставлен на {when_text(moment)}."
+            if name == "get_alarms":
+                alarms = await asyncio.to_thread(self._store.list_alarms, self._user_id)
+                report = "\n".join(
+                    f"⏰ #{alarm.id} {when_text(datetime.fromtimestamp(alarm.fire_at, TZ))} — {alarm.text}"
+                    for alarm in alarms
+                ) or "Активных будильников нет."
+                return _json({"alarms": [alarm.as_dict() for alarm in alarms]}), report
+            if name == "cancel_alarm":
+                alarm = await asyncio.to_thread(self._store.cancel_alarm, self._user_id, int(arguments["alarm_id"]))
+                if alarm is None:
+                    return _json({"ok": False}), "Будильник не найден или уже сработал."
+                return _json({"ok": True, **alarm.as_dict()}), f"Будильник #{alarm.id} отменён."
+            if name == "set_event_reminders" and self._reminders:
+                enabled = bool(arguments["enabled"])
+                await asyncio.to_thread(self._store.set_reminders, self._user_id, self._chat_id, enabled)
+                report = (
+                    f"Напоминания за {REMINDER_MINUTES} минут до событий включены."
+                    if enabled else "Напоминания о событиях выключены."
+                )
+                return _json({"ok": True, "enabled": enabled}), report
+        except (ValueError, KeyError) as exc:
+            message = str(exc) if isinstance(exc, ValueError) else "Не хватает параметров."
+            return _json({"ok": False, "error": message}), message
+        return _json({"ok": False}), "Инструмент недоступен."
+
+
+class UserToolset:
+    """Объединяет наборы пользовательских инструментов под интерфейсом списков."""
+
+    def __init__(self, *toolsets: Any) -> None:
+        self._toolsets = toolsets
+        self._owners = {item["name"]: toolset for toolset in toolsets for item in toolset.descriptors}
+
+    @property
+    def descriptors(self) -> list[dict]:
+        return [item for toolset in self._toolsets for item in toolset.descriptors]
+
+    def stage(self, name: str) -> Stage:
+        return self._owners[name].stage(name)
+
+    async def call(self, name: str, arguments: dict) -> tuple[str, str]:
+        return await self._owners[name].call(name, arguments)
+
+
+def _json(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+# Отправка и планировщик ---------------------------------------------------------
+
+class TelegramNotifier:
+    """Отправка сообщений из ядра через Telegram Bot API."""
+
+    def __init__(self, token: str, http: Any) -> None:
+        self._url = f"https://api.telegram.org/bot{token}/sendMessage"
+        self._http = http
+
+    async def send(self, chat_id: int, text: str) -> bool | None:
+        """True — отправлено, False — Telegram отказал навсегда, None — можно повторить позже."""
+        try:
+            response = await self._http.request(
+                "POST", self._url, json={"chat_id": chat_id, "text": text}, timeout=10
+            )
+        except Exception as exc:  # сетевые ошибки HTTP-клиента
+            logger.warning("Не удалось отправить сообщение планировщика: %s", type(exc).__name__)
+            return None
+        if 200 <= response.status_code < 300:
+            return True
+        if response.status_code == 429 or response.status_code >= 500:
+            return None
+        logger.warning("Telegram отклонил сообщение планировщика (HTTP %s).", response.status_code)
+        return False
+
+
+@dataclass(frozen=True)
+class SchedulerContext:
+    notifier: TelegramNotifier | None
+    calendar: Any
+    owner_id: int | None
+    has_access: Callable[[int], bool]
+
+
+class Scheduler:
+    def __init__(
+        self, store: AlarmStore, context: Callable[[], SchedulerContext | None], *,
+        clock: Callable[[], float] = unix_time,
+    ) -> None:
+        self._store = store
+        self._context = context
+        self._clock = clock
+        self._last_reminders = 0.0
+        self._last_purge = 0.0
+
+    async def run(self) -> None:
+        while True:
+            try:
+                await self.tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Ошибка планировщика будильников и напоминаний")
+            await asyncio.sleep(TICK_SECONDS)
+
+    async def tick(self) -> None:
+        context = self._context()
+        if context is None or context.notifier is None:
+            return
+        now = self._clock()
+        await self.send_alarms(context, now)
+        if now - self._last_reminders >= REMINDER_CHECK_SECONDS:
+            self._last_reminders = now
+            await self.send_event_reminders(context, now)
+        if now - self._last_purge >= 3600:
+            self._last_purge = now
+            await asyncio.to_thread(self._store.purge, now)
+
+    async def send_alarms(self, context: SchedulerContext, now: float) -> None:
+        for alarm in await asyncio.to_thread(self._store.claim_due, now):
+            label = "" if alarm.text == "Будильник" else f": {alarm.text}"
+            when = datetime.fromtimestamp(alarm.fire_at, TZ)
+            sent = await context.notifier.send(alarm.chat_id, f"⏰ Будильник{label} ({when:%H:%M})")
+            if sent is None and now - alarm.fire_at < RETRY_WINDOW_SECONDS:
+                await asyncio.to_thread(self._store.release, alarm.id)
+
+    async def send_event_reminders(self, context: SchedulerContext, now: float) -> None:
+        upcoming = getattr(context.calendar, "upcoming", None)
+        if upcoming is None:
+            return
+        settings = await asyncio.to_thread(self._store.reminder_settings)
+        targets = {
+            user_id: chat_id for user_id, (chat_id, enabled) in settings.items()
+            if enabled and context.has_access(user_id)
+        }
+        # Владелец календаря получает напоминания, пока сам их не выключит.
+        if context.owner_id is not None and context.owner_id not in settings:
+            targets[context.owner_id] = context.owner_id
+        if not targets:
+            return
+        moment = datetime.fromtimestamp(now, TZ)
+        try:
+            events = await upcoming(moment, moment + timedelta(minutes=REMINDER_MINUTES, seconds=REMINDER_CHECK_SECONDS))
+        except Exception as exc:  # календарь временно недоступен
+            logger.warning("Напоминания пропущены: календарь недоступен (%s).", type(exc).__name__)
+            return
+        for event in events:
+            minutes_left = (event.start - moment).total_seconds() / 60
+            if event.all_day or not 0 < minutes_left <= REMINDER_MINUTES:
+                continue
+            key = self._store.event_key(event.public_id, event.start)
+            text = f"🔔 Через {max(1, round(minutes_left))} мин: {event.label} «{event.title}», {event.when()}"
+            for user_id, chat_id in targets.items():
+                if not await asyncio.to_thread(self._store.mark_reminded, user_id, key, now):
+                    continue
+                if await context.notifier.send(chat_id, text) is None:
+                    await asyncio.to_thread(self._store.unmark_reminded, user_id, key)
