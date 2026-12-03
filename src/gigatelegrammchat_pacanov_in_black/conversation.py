@@ -1,18 +1,24 @@
 """Сессии, настройки и права пользователей Telegram."""
 
 import asyncio
+import json
 import logging
 import secrets
 from dataclasses import asdict
 from sqlite3 import Error as SQLiteError
 from time import time
 
+from openai.types.chat import ChatCompletionMessageParam
+
+from .agent_protocol import ListKind, ListOperation, Progress, Stage
 from .assistant import AssistantService, CalendarProposal
 from .calendar_mcp import MCPError
 from .repository import SQLiteRepository
-from .todo_service import TodoOperation, TodoService, UserTodoTools
+from .list_service import LIST_NAMES, ListService, UserListTools
 
 CONFIRMATION_TTL = 600
+HISTORY_MESSAGES = 12
+HISTORY_CHARS_PER_MESSAGE = 3_000
 logger = logging.getLogger(__name__)
 
 
@@ -32,7 +38,7 @@ class ConversationService:
     ):
         self.assistant = assistant
         self.repository = repository
-        self.todos = TodoService(repository)
+        self.lists = ListService(repository)
         self.owner_id = owner_id
         self.admin_ids = admin_ids
         self.user_locks = user_locks or tuple(asyncio.Lock() for _ in range(64))
@@ -42,47 +48,89 @@ class ConversationService:
         return self.user_locks[user_id % len(self.user_locks)]
 
     async def answer(
-        self, text: str, user_id: int | None, chat_id: int | None
+        self, text: str, user_id: int | None, chat_id: int | None, *, progress: Progress | None = None
     ) -> dict[str, str]:
         if user_id is None or chat_id != user_id:
             return {"result": await self.assistant.answer(text)}
         async with self.lock_for(user_id):
-            confirmation_id = None
-            allow_calendar = user_id == self.owner_id
-            result, proposal = await self.assistant.respond(
-                text, todo=UserTodoTools(self.todos, user_id), allow_calendar=allow_calendar
+            return await self._answer_private(text, user_id, progress)
+
+    async def answer_photo(
+        self, image: bytes, mime_type: str, caption: str, user_id: int, chat_id: int, *,
+        progress: Progress | None = None,
+    ) -> dict[str, str]:
+        if user_id != chat_id:
+            raise TelegramAccessDenied("Распознавание фото доступно в личном чате с ботом.")
+        async with self.lock_for(user_id):
+            if progress is not None:
+                progress(Stage.OCR)
+            async with asyncio.timeout(32):
+                recognized = await self.assistant.recognize_image(image, mime_type)
+            if not recognized:
+                return {"result": "На фото не удалось разобрать текст. Попробуй отправить более чёткий снимок."}
+            # Подпись пользователя отделена от текста, извлечённого из изображения.
+            text = json.dumps(
+                {"подпись пользователя": caption, "OCR-текст фотографии": recognized},
+                ensure_ascii=False,
             )
-            if proposal is not None and allow_calendar:
-                confirmation_id = self.confirmation_prefix + secrets.token_urlsafe(18)
-                now = time()
-                await asyncio.to_thread(
-                    self.repository.store_confirmation,
-                    confirmation_id, user_id, chat_id, proposal.name,
-                    proposal.arguments, now + CONFIRMATION_TTL, now,
-                )
+            if caption:
+                return await self._answer_private(text, user_id, progress)
+            result = f"Текст с фото:\n{recognized}"
+            await self._save_exchange(user_id, text, result)
+            return {"result": result}
+
+    async def _answer_private(
+        self, text: str, user_id: int, progress: Progress | None
+    ) -> dict[str, str]:
+        if progress is not None:
+            progress(Stage.CONTEXT)
+        stored = await asyncio.to_thread(self.repository.history, user_id, user_id, HISTORY_MESSAGES)
+        history: list[ChatCompletionMessageParam] = [
+            {"role": "user" if entry["role"] == "user" else "assistant",
+             "content": entry["content"][:HISTORY_CHARS_PER_MESSAGE]}
+            for entry in stored
+        ]
+        allow_calendar = user_id == self.owner_id
+        result, proposal = await self.assistant.respond(
+            text, lists=UserListTools(self.lists, user_id), allow_calendar=allow_calendar,
+            history=history, progress=progress,
+        )
+        response = {"result": result}
+        if proposal is not None and allow_calendar:
+            confirmation_id = self.confirmation_prefix + secrets.token_urlsafe(18)
+            now = time()
             await asyncio.to_thread(
-                self.repository.append_exchange, user_id, chat_id, text, result, time()
+                self.repository.store_confirmation,
+                confirmation_id, user_id, user_id, proposal.name,
+                proposal.arguments, now + CONFIRMATION_TTL, now,
             )
-            response = {"result": result}
-            if confirmation_id is not None:
-                response["confirmation_id"] = confirmation_id
-            return response
+            response["confirmation_id"] = confirmation_id
+        await self._save_exchange(user_id, text, result)
+        return response
+
+    async def _save_exchange(self, user_id: int, text: str, result: str) -> None:
+        try:
+            await asyncio.to_thread(
+                self.repository.append_exchange, user_id, user_id, text, result, time()
+            )
+        except SQLiteError:
+            logger.warning("Не удалось сохранить ответ в историю.")
 
     async def transcribe(self, audio: bytes) -> str:
         return await self.assistant.transcribe(audio)
 
-    async def todo(
-        self, user_id: int, chat_id: int, operation: TodoOperation, *,
+    async def personal_list(
+        self, kind: ListKind, user_id: int, chat_id: int, operation: ListOperation, *,
         page: int, title: str = "", item_id: int = 0,
     ) -> dict[str, object]:
         if user_id != chat_id:
-            raise TelegramAccessDenied("Список дел доступен в личном чате с ботом.")
+            raise TelegramAccessDenied(f"{LIST_NAMES[kind]} доступен в личном чате с ботом.")
         async with self.lock_for(user_id):
             message = ""
             if operation != "list":
-                change = await self.todos.change(user_id, operation, title=title, item_id=item_id)
+                change = await self.lists.change(kind, user_id, operation, title=title, item_id=item_id)
                 message = change.message
-            selection = await self.todos.list(user_id, 1 if operation == "add" else page)
+            selection = await self.lists.list(kind, user_id, 1 if operation == "add" else page)
         return {"result": message, **asdict(selection)}
 
     async def user_settings(

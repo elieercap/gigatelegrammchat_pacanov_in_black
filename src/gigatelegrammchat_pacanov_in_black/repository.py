@@ -13,11 +13,14 @@ from tempfile import mkstemp
 
 from cryptography.fernet import Fernet
 
+from .agent_protocol import ListKind
+
 MAX_PENDING_CONFIRMATIONS = 100
+LIST_TABLES: dict[ListKind, str] = {"todo": "todo_list", "shopping": "shopping_list"}
 
 
 @dataclass(frozen=True)
-class TodoItem:
+class ListItem:
     id: int
     title: str
     done: bool
@@ -92,6 +95,8 @@ class SQLiteRepository:
                 );
                 CREATE INDEX IF NOT EXISTS todo_list_user_id_id
                     ON todo_list(user_id, id DESC);
+                CREATE INDEX IF NOT EXISTS shopping_list_user_id_id
+                    ON shopping_list(user_id, id DESC);
                 CREATE TABLE IF NOT EXISTS user_preferences (
                     user_id TEXT NOT NULL PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
                     payload BLOB NOT NULL
@@ -101,74 +106,90 @@ class SQLiteRepository:
                 "INSERT OR IGNORE INTO assistant_metadata (name, value) VALUES ('key_check', ?)",
                 (key_check,),
             )
-            connection.execute(
-                """INSERT OR IGNORE INTO assistant_metadata (name, value)
-                   SELECT 'todo_id', COALESCE(MAX(id), 0) FROM todo_list"""
-            )
-            connection.execute(
-                """UPDATE assistant_metadata
-                   SET value = MAX(CAST(value AS INTEGER), (SELECT COALESCE(MAX(id), 0) FROM todo_list))
-                   WHERE name = 'todo_id'"""
-            )
             (stored_check,) = connection.execute(
                 "SELECT value FROM assistant_metadata WHERE name = 'key_check'"
             ).fetchone()
             if not hmac.compare_digest(stored_check, key_check):
                 raise ValueError("Ключ шифрования не соответствует базе ассистента.")
+            for kind, table in LIST_TABLES.items():
+                connection.execute(
+                    f"""INSERT INTO assistant_metadata (name, value)
+                        VALUES (?, (SELECT COALESCE(MAX(id), 0) FROM {table}))
+                        ON CONFLICT(name) DO UPDATE SET value =
+                            MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER))""",
+                    (f"{kind}_id",),
+                )
         self._cipher = cipher
         self._scope_key = scope_key
 
-    def add_todo(self, user_id: int, title: str) -> TodoItem:
+    def add_list_items(self, kind: ListKind, user_id: int, titles: list[str]) -> list[int]:
+        table = LIST_TABLES[kind]
         owner = self._user_scope(user_id)
-        payload = self._encrypt({"title": title})
+        payloads = [self._encrypt({"title": title}) for title in titles]
         with self._connection() as connection:
             connection.execute("INSERT OR IGNORE INTO users (id) VALUES (?)", (owner,))
-            (item_id,) = connection.execute(
-                "UPDATE assistant_metadata SET value = CAST(value AS INTEGER) + 1 "
-                "WHERE name = 'todo_id' RETURNING value"
+            (last_id,) = connection.execute(
+                "UPDATE assistant_metadata SET value = CAST(value AS INTEGER) + ? "
+                "WHERE name = ? RETURNING CAST(value AS INTEGER)",
+                (len(titles), f"{kind}_id"),
             ).fetchone()
-            connection.execute(
-                "INSERT INTO todo_list (id, user_id, title) VALUES (?, ?, ?)",
-                (int(item_id), owner, payload),
+            ids = list(range(last_id - len(titles) + 1, last_id + 1))
+            connection.executemany(
+                f"INSERT INTO {table} (id, user_id, title) VALUES (?, ?, ?)",
+                [(item_id, owner, payload) for item_id, payload in zip(ids, payloads, strict=True)],
             )
-        return TodoItem(id=int(item_id), title=title, done=False)
+        return ids
 
-    def list_todos(self, user_id: int, limit: int, offset: int) -> tuple[list[TodoItem], int]:
-        if limit <= 0:
+    def list_items(
+        self, kind: ListKind, user_id: int, limit: int, offset: int, query: str = ""
+    ) -> tuple[list[ListItem], int]:
+        table = LIST_TABLES[kind]
+        owner = self._user_scope(user_id)
+        if query:
+            items = []
+            count = 0
             with self._connection() as connection:
-                total = connection.execute(
-                    "SELECT COUNT(*) FROM todo_list WHERE user_id = ?",
-                    (self._user_scope(user_id),),
-                ).fetchone()[0]
-            return [], total
+                rows = connection.execute(
+                    f"SELECT id, title, done FROM {table} WHERE user_id = ? ORDER BY id DESC",
+                    (owner,),
+                )
+                for item_id, encrypted, done in rows:
+                    title = self._decrypt(encrypted)["title"]
+                    if query not in title.casefold():
+                        continue
+                    if offset <= count < offset + limit:
+                        items.append(ListItem(item_id, title, bool(done)))
+                    count += 1
+            return items, count
         with self._connection() as connection:
             connection.execute("BEGIN")
-            owner = self._user_scope(user_id)
             total = connection.execute(
-                "SELECT COUNT(*) FROM todo_list WHERE user_id = ?", (owner,)
+                f"SELECT COUNT(*) FROM {table} WHERE user_id = ?", (owner,)
             ).fetchone()[0]
             rows = connection.execute(
-                "SELECT id, title, done FROM todo_list WHERE user_id = ? "
+                f"SELECT id, title, done FROM {table} WHERE user_id = ? "
                 "ORDER BY id DESC LIMIT ? OFFSET ?",
-                (owner, limit, max(offset, 0)),
+                (owner, limit, offset),
             ).fetchall()
         return [
-            TodoItem(id=item_id, title=self._decrypt(title)["title"], done=bool(done))
+            ListItem(id=item_id, title=self._decrypt(title)["title"], done=bool(done))
             for item_id, title, done in rows
         ], total
 
-    def set_todo_done(self, user_id: int, item_id: int, done: bool) -> bool:
+    def set_list_item_done(self, kind: ListKind, user_id: int, item_id: int, done: bool) -> bool:
+        table = LIST_TABLES[kind]
         with self._connection() as connection:
             cursor = connection.execute(
-                "UPDATE todo_list SET done = ? WHERE id = ? AND user_id = ?",
+                f"UPDATE {table} SET done = ? WHERE id = ? AND user_id = ?",
                 (int(done), item_id, self._user_scope(user_id)),
             )
             return cursor.rowcount > 0
 
-    def delete_todo(self, user_id: int, item_id: int) -> bool:
+    def delete_list_item(self, kind: ListKind, user_id: int, item_id: int) -> bool:
+        table = LIST_TABLES[kind]
         with self._connection() as connection:
             cursor = connection.execute(
-                "DELETE FROM todo_list WHERE id = ? AND user_id = ?",
+                f"DELETE FROM {table} WHERE id = ? AND user_id = ?",
                 (item_id, self._user_scope(user_id)),
             )
             return cursor.rowcount > 0

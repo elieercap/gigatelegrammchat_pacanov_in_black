@@ -1,25 +1,33 @@
 """Клиент прикладных операций в процессе ядра."""
 
+import json
 from base64 import b64encode
+from collections.abc import Awaitable, Callable
 from typing import Literal, TypedDict, cast
 
 import httpx
 
+from .agent_protocol import ListKind, ListOperation, PROGRESS_MEDIA_TYPE, Stage
+
 CalendarDecision = Literal["confirm", "cancel"]
-TodoOperation = Literal["list", "add", "complete", "reopen", "delete"]
+ShowProgress = Callable[[Stage], Awaitable[None]]
 
 
-class TodoItemView(TypedDict):
+class ListItemView(TypedDict):
     id: int
     title: str
     done: bool
 
 
-class TodoView(TypedDict):
+class ListView(TypedDict):
     result: str
-    items: list[TodoItemView]
+    items: list[ListItemView]
     page: int
     pages: int
+
+
+class CoreActionError(RuntimeError):
+    """Ядро вернуло сообщение об ошибке выполнения."""
 
 
 class CoreClient:
@@ -36,11 +44,36 @@ class CoreClient:
         return result
 
     async def answer_for_user(
-        self, text: str, user_id: int, chat_id: int
+        self, text: str, user_id: int, chat_id: int, *, progress: ShowProgress
     ) -> tuple[str, str | None]:
-        return await self._request(
-            {"action": "answer", "text": text, "user_id": user_id, "chat_id": chat_id}
+        return await self._stream_answer(
+            {"action": "answer", "text": text, "user_id": user_id, "chat_id": chat_id}, progress
         )
+
+    async def answer_photo(
+        self, image: bytes, caption: str, user_id: int, chat_id: int, *, progress: ShowProgress
+    ) -> tuple[str, str | None]:
+        return await self._stream_answer({
+            "action": "photo", "image": b64encode(image).decode("ascii"), "caption": caption,
+            "user_id": user_id, "chat_id": chat_id,
+        }, progress)
+
+    async def _stream_answer(
+        self, payload: dict[str, str | int], progress: ShowProgress
+    ) -> tuple[str, str | None]:
+        async with self.client.stream(
+            "POST", self.url, json=payload, headers={"Accept": PROGRESS_MEDIA_TYPE}, timeout=85,
+        ) as response:
+            response.raise_for_status()
+            async for line in response.aiter_lines():
+                event = json.loads(line)
+                if "stage" in event:
+                    await progress(Stage(event["stage"]))
+                    continue
+                if event["status"] != 200:
+                    raise CoreActionError(event["detail"])
+                return self._read_answer(event)
+        raise CoreActionError("Ядро завершило соединение без ответа.")
 
     async def resolve_confirmation(
         self, action: CalendarDecision, confirmation_id: str, user_id: int, chat_id: int
@@ -82,18 +115,19 @@ class CoreClient:
         data = await self._request_data({"action": "admin_status", "user_id": user_id, "chat_id": chat_id})
         return data["result"]
 
-    async def todo(
+    async def personal_list(
         self,
-        operation: TodoOperation,
+        kind: ListKind,
+        operation: ListOperation,
         user_id: int,
         chat_id: int,
         *,
         page: int = 1,
         title: str | None = None,
         item_id: int | None = None,
-    ) -> TodoView:
+    ) -> ListView:
         payload: dict[str, str | int] = {
-            "action": "todo", "operation": operation,
+            "action": kind, "operation": operation,
             "user_id": user_id, "chat_id": chat_id, "page": page,
         }
         if title is not None:
@@ -110,7 +144,7 @@ class CoreClient:
                     or not isinstance(item.get("title"), str)
                     or not isinstance(item.get("done"), bool)):
                 raise TypeError("Некорректный ответ ядра")
-        return cast(TodoView, data)
+        return cast(ListView, data)
 
     async def _request_data(self, payload: dict[str, str | int | bool]) -> dict[str, object]:
         response = await self.client.post(self.url, json=payload)
@@ -124,11 +158,15 @@ class CoreClient:
         return data
 
     async def _request(self, payload: dict[str, str | int]) -> tuple[str, str | None]:
-        data = await self._request_data(payload)
+        return self._read_answer(await self._request_data(payload))
+
+    @staticmethod
+    def _read_answer(data: dict[str, object]) -> tuple[str, str | None]:
+        result = data.get("result")
         confirmation_id = data.get("confirmation_id")
-        if confirmation_id is not None and not isinstance(confirmation_id, str):
-            raise TypeError("Некорректный идентификатор подтверждения")
-        return data["result"], confirmation_id
+        if not isinstance(result, str) or (confirmation_id is not None and not isinstance(confirmation_id, str)):
+            raise TypeError("Некорректный ответ ядра")
+        return result, confirmation_id
 
     async def aclose(self) -> None:
         await self.client.aclose()

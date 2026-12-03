@@ -29,7 +29,7 @@ class CalendarConfirmationTests(IsolatedAsyncioTestCase):
         )
         self.assistant = SimpleNamespace(
             answer=AsyncMock(return_value="Обычный ответ."),
-            respond=AsyncMock(side_effect=lambda text, *, todo, allow_calendar: (
+            respond=AsyncMock(side_effect=lambda text, *, lists, allow_calendar, history, progress: (
                 (self.preview, self.proposal) if allow_calendar else ("Обычный ответ.", None)
             )),
             execute=AsyncMock(return_value=self.executed),

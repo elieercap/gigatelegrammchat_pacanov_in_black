@@ -4,13 +4,14 @@ import asyncio
 import logging
 import os
 import re
-from contextlib import aclosing, suppress
+from collections.abc import AsyncIterator
+from contextlib import aclosing, asynccontextmanager, suppress
 from importlib.metadata import PackageNotFoundError, version
 from typing import Literal
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import (
@@ -20,10 +21,22 @@ from aiogram.types import (
 from aiogram.utils.token import TokenValidationError
 import httpx
 
-from .core_client import CalendarDecision, CoreClient, TodoOperation, TodoView
+from .agent_protocol import MAX_IMAGE_SIZE, MAX_ITEM_TITLE, ListKind, ListOperation, Stage
+from .core_client import CalendarDecision, CoreActionError, CoreClient, ListView, ShowProgress
 
 dp = Dispatcher()
 logger = logging.getLogger("harness.telegram")
+_STAGE_LABELS = {
+    Stage.CONTEXT: "Читаю контекст разговора",
+    Stage.OCR: "Распознаю текст на фото",
+    Stage.TODO_READ: "Ищу в списке дел",
+    Stage.TODO_WRITE: "Обновляю список дел",
+    Stage.SHOPPING_READ: "Ищу в списке покупок",
+    Stage.SHOPPING_WRITE: "Обновляю список покупок",
+    Stage.CALENDAR: "Проверяю календарь",
+}
+_LIST_LABELS = {"todo": "Список задач", "shopping": "Список покупок"}
+_IMAGE_MIME_TYPES = {"image/jpeg", "image/png", "image/webp"}
 
 
 def project_version_text() -> str:
@@ -54,6 +67,10 @@ class TodoAction(CallbackData, prefix="todo"):
     page: int
 
 
+class ShoppingAction(TodoAction, prefix="shopping"):
+    pass
+
+
 def confirmation_keyboard(confirmation_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(
@@ -71,14 +88,57 @@ def confirmation_keyboard(confirmation_id: str) -> InlineKeyboardMarkup:
     ]])
 
 
-async def reply(m: Message, text: str, assistant: CoreClient) -> None:
+@asynccontextmanager
+async def temporary_progress(message: Message, initial: str) -> AsyncIterator[ShowProgress]:
+    status: Message | None = None
+    current = initial
+    with suppress(TelegramAPIError, TimeoutError):
+        async with asyncio.timeout(3):
+            status = await message.answer(f"⏳ {initial}", disable_notification=True)
+
+    async def update(stage: Stage) -> None:
+        nonlocal current
+        label = _STAGE_LABELS[stage]
+        if status is None or label == current:
+            return
+        current = label
+        with suppress(TelegramAPIError, TimeoutError):
+            async with asyncio.timeout(2):
+                await status.edit_text(f"⏳ {label}")
+
+    try:
+        yield update
+    finally:
+        if status is not None:
+            with suppress(TelegramAPIError, TimeoutError):
+                async with asyncio.timeout(4):
+                    try:
+                        await status.delete()
+                    except TelegramRetryAfter as exc:
+                        if exc.retry_after <= 2:
+                            await asyncio.sleep(exc.retry_after)
+                            await status.delete()
+
+
+async def send_answer(m: Message, text: str, confirmation_id: str | None = None) -> None:
+    # Telegram считает UTF-16, поэтому 2 000 кодовых точек укладываются и с эмодзи.
+    size = 2_000
+    for start in range(0, len(text), size):
+        keyboard = confirmation_keyboard(confirmation_id) if confirmation_id and start + size >= len(text) else None
+        await m.answer(text[start:start + size], reply_markup=keyboard)
+
+
+async def reply(m: Message, text: str, assistant: CoreClient, progress: ShowProgress) -> None:
     try:
         if m.chat.type == ChatType.PRIVATE and m.from_user is not None:
-            result, confirmation_id = await assistant.answer_for_user(text, m.from_user.id, m.chat.id)
-            keyboard = confirmation_keyboard(confirmation_id) if confirmation_id else None
-            await m.answer(result, reply_markup=keyboard)
+            result, confirmation_id = await assistant.answer_for_user(
+                text, m.from_user.id, m.chat.id, progress=progress
+            )
+            await send_answer(m, result, confirmation_id)
         else:
-            await m.answer(await assistant.answer(text))
+            await send_answer(m, await assistant.answer(text))
+    except CoreActionError as exc:
+        await m.answer(str(exc))
     except Exception:
         logger.exception("Ошибка при подготовке или отправке ответа")
         await m.answer("Не удалось отправить ответ. Попробуй ещё раз.")
@@ -170,46 +230,47 @@ async def show_admin_status(m: Message, user_id: int, assistant: CoreClient) -> 
     await m.answer(result)
 
 
-def todo_keyboard(data: TodoView) -> InlineKeyboardMarkup | None:
+def list_keyboard(kind: ListKind, data: ListView) -> InlineKeyboardMarkup | None:
+    callback_type = ShoppingAction if kind == "shopping" else TodoAction
     page, pages = data["page"], data["pages"]
     rows: list[list[InlineKeyboardButton]] = []
     for item in data["items"]:
         item_id, done = item["id"], item["done"]
         operation = "reopen" if done else "complete"
-        label = "Вернуть" if done else "Готово"
+        label = "Вернуть" if done else ("Куплено" if kind == "shopping" else "Готово")
         rows.append([
             InlineKeyboardButton(
                 text=f"{label} #{item_id}",
-                callback_data=TodoAction(operation=operation, item_id=item_id, page=page).pack(),
+                callback_data=callback_type(operation=operation, item_id=item_id, page=page).pack(),
             ),
             InlineKeyboardButton(
                 text=f"Удалить #{item_id}",
-                callback_data=TodoAction(operation="delete", item_id=item_id, page=page).pack(),
+                callback_data=callback_type(operation="delete", item_id=item_id, page=page).pack(),
             ),
         ])
     if pages > 1:
         controls = []
         if page > 1:
             controls.append(InlineKeyboardButton(
-                text="←", callback_data=TodoAction(operation="list", item_id=0, page=page - 1).pack()
+                text="←", callback_data=callback_type(operation="list", item_id=0, page=page - 1).pack()
             ))
-        controls.append(InlineKeyboardButton(text=f"{page}/{pages}", callback_data=TodoAction(
+        controls.append(InlineKeyboardButton(text=f"{page}/{pages}", callback_data=callback_type(
             operation="list", item_id=0, page=page
         ).pack()))
         if page < pages:
             controls.append(InlineKeyboardButton(
-                text="→", callback_data=TodoAction(operation="list", item_id=0, page=page + 1).pack()
+                text="→", callback_data=callback_type(operation="list", item_id=0, page=page + 1).pack()
             ))
         rows.append(controls)
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
-def todo_text(data: TodoView) -> str:
+def list_text(kind: ListKind, data: ListView) -> str:
     items = data["items"]
     page, pages = data["page"], data["pages"]
-    lines = ["Список задач"]
+    lines = [_LIST_LABELS[kind]]
     if not items:
-        lines.append("Пока задач нет. Добавь задачу командой /todo add <название>.")
+        lines.append(f"Пока здесь пусто. Добавь позицию командой /{kind} add <название>.")
     else:
         lines.extend(
             f"{'✅' if item['done'] else '▫️'} #{item['id']} {item['title']}" for item in items
@@ -221,74 +282,80 @@ def todo_text(data: TodoView) -> str:
     return "\n".join(lines)
 
 
-async def show_todo(
-    m: Message, assistant: CoreClient, *, operation: TodoOperation = "list", title: str | None = None
+async def show_list(
+    m: Message, assistant: CoreClient, kind: ListKind, *,
+    operation: ListOperation = "list", title: str | None = None
 ) -> None:
     if m.chat.type != ChatType.PRIVATE or m.from_user is None:
-        await m.answer("Список задач доступен только в личном чате с ботом.")
+        await m.answer(f"{_LIST_LABELS[kind]} доступен в личном чате с ботом.")
         return
     try:
-        data = await assistant.todo(operation, m.from_user.id, m.chat.id, title=title)
+        data = await assistant.personal_list(kind, operation, m.from_user.id, m.chat.id, title=title)
     except Exception:
-        logger.exception("Не удалось выполнить операцию со списком задач")
-        await m.answer("Не удалось обновить список задач. Попробуй ещё раз.")
+        logger.exception("Не удалось выполнить операцию с личным списком")
+        await m.answer("Не удалось обновить список. Попробуй ещё раз.")
         return
-    await m.answer(todo_text(data), reply_markup=todo_keyboard(data))
+    await m.answer(list_text(kind, data), reply_markup=list_keyboard(kind, data))
 
 
-@dp.message(Command("todo"))
-async def cmd_todo(m: Message, command: CommandObject, assistant: CoreClient) -> None:
+@dp.message(Command("todo", "shopping", "shop"))
+async def cmd_list(m: Message, command: CommandObject, assistant: CoreClient) -> None:
+    kind: ListKind = "todo" if command.command == "todo" else "shopping"
     args = (command.args or "").strip()
     if args.startswith("add") and (len(args) == 3 or args[3].isspace()):
         title = args[3:].strip()
         if not title:
-            await m.answer("Укажи название в команде /todo add <название>.")
+            await m.answer(f"Укажи название в команде /{kind} add <название>.")
             return
-        if len(title) > 240:
-            await m.answer("Название задачи должно быть не длиннее 240 символов.")
+        if len(title) > MAX_ITEM_TITLE:
+            await m.answer(f"Название должно быть не длиннее {MAX_ITEM_TITLE} символов.")
             return
-        await show_todo(m, assistant, operation="add", title=title)
+        await show_list(m, assistant, kind, operation="add", title=title)
         return
     if args and args != "list":
-        await m.answer("Используй /todo для списка или /todo add <название> для новой задачи.")
+        await m.answer(f"Используй /{kind} для списка или /{kind} add <название> для новой позиции.")
         return
-    await show_todo(m, assistant)
+    await show_list(m, assistant, kind)
 
 
 @dp.callback_query(TodoAction.filter())
-async def on_todo_action(query: CallbackQuery, callback_data: TodoAction, assistant: CoreClient) -> None:
+@dp.callback_query(ShoppingAction.filter())
+async def on_list_action(query: CallbackQuery, callback_data: TodoAction, assistant: CoreClient) -> None:
+    kind: ListKind = "shopping" if isinstance(callback_data, ShoppingAction) else "todo"
     message = query.message
     if not isinstance(message, Message) or message.chat.type != ChatType.PRIVATE:
-        await query.answer("Список задач доступен в личном чате с ботом.", show_alert=True)
+        await query.answer(f"{_LIST_LABELS[kind]} доступен в личном чате с ботом.", show_alert=True)
         return
     await query.answer()
     try:
-        data = await assistant.todo(
-            callback_data.operation, query.from_user.id, message.chat.id,
+        data = await assistant.personal_list(
+            kind, callback_data.operation, query.from_user.id, message.chat.id,
             page=callback_data.page, item_id=callback_data.item_id or None,
         )
     except Exception:
-        logger.exception("Не удалось выполнить действие со списком задач")
-        await message.answer("Не удалось обновить список задач. Попробуй ещё раз.")
+        logger.exception("Не удалось выполнить действие с личным списком")
+        await message.answer("Не удалось обновить список. Попробуй ещё раз.")
         return
     with suppress(TelegramBadRequest):
-        await message.edit_text(todo_text(data), reply_markup=todo_keyboard(data))
+        await message.edit_text(list_text(kind, data), reply_markup=list_keyboard(kind, data))
 
 
 @dp.message(CommandStart())
 async def cmd_start(m: Message) -> None:
-    await m.answer("Привет! Я твой ассистент. Напиши сообщение или отправь голосовое. Список команд покажет /help.")
+    await m.answer("Привет! Я твой ассистент. Напиши сообщение, отправь голосовое или фото с текстом. Список команд покажет /help.")
 
 
 @dp.message(Command("help"))
 async def cmd_help(m: Message) -> None:
-    text = "Отправь текст или голосовое сообщение. Я отвечу текстом.\n\n"
+    text = "Можно написать, отправить голосовое или прислать фото с текстом.\n\n"
     text += (
         "/start — начать разговор.\n/help — помощь.\n"
         "/version — версия бота.\n/myid — показать твой Telegram ID."
     )
     if m.chat.type == ChatType.PRIVATE:
         text += "\n/todo — список задач.\n/todo add <название> — добавить задачу."
+        text += "\n/shopping — покупки.\n/shopping add <название> — добавить покупку."
+        text += "\nК фото можно добавить подпись, например «Добавь это в список покупок»."
         text += "\n/settings — личные настройки.\n/delete_data — удалить сохранённые ботом данные."
     await m.answer(text)
 
@@ -357,28 +424,58 @@ async def cmd_delete_data(m: Message, command: CommandObject, assistant: CoreCli
 
 @dp.message(F.voice)
 async def on_voice(m: Message, assistant: CoreClient) -> None:
-    try:
-        data = await m.bot.download(m.voice)
-        if data is None:
-            raise ValueError("Telegram не вернул файл голосового сообщения")
-        with data:
-            transcript = await assistant.transcribe(data.read())
-    except Exception:
-        logger.exception("Ошибка при скачивании или распознавании голосового сообщения")
-        await m.answer("Не удалось распознать голосовое сообщение. Попробуй ещё раз.")
-        return
-    if not transcript:
-        await m.answer("В голосовом сообщении не удалось разобрать речь.")
-        return
-    show_transcript = m.chat.type != ChatType.PRIVATE
-    if m.chat.type == ChatType.PRIVATE and m.from_user is not None:
+    async with temporary_progress(m, "Распознаю голосовое сообщение") as progress:
         try:
-            _, show_transcript, _ = await assistant.settings(m.from_user.id, m.chat.id)
+            data = await m.bot.download(m.voice)
+            if data is None:
+                raise ValueError("Telegram не вернул файл голосового сообщения")
+            with data:
+                transcript = await assistant.transcribe(data.read())
         except Exception:
-            logger.exception("Не удалось получить настройку расшифровки")
-    if show_transcript:
-        await m.answer(f"🎤 Распознал: {transcript}")
-    await reply(m, transcript, assistant)
+            logger.exception("Ошибка при скачивании или распознавании голосового сообщения")
+            await m.answer("Не удалось распознать голосовое сообщение. Попробуй ещё раз.")
+            return
+        if not transcript:
+            await m.answer("В голосовом сообщении не удалось разобрать речь.")
+            return
+        show_transcript = m.chat.type != ChatType.PRIVATE
+        if m.chat.type == ChatType.PRIVATE and m.from_user is not None:
+            try:
+                _, show_transcript, _ = await assistant.settings(m.from_user.id, m.chat.id)
+            except Exception:
+                logger.exception("Не удалось получить настройку расшифровки")
+        if show_transcript:
+            await send_answer(m, f"🎤 Распознал: {transcript}")
+        await reply(m, transcript, assistant, progress)
+
+
+@dp.message(F.photo | F.document.mime_type.in_(_IMAGE_MIME_TYPES))
+async def on_photo(m: Message, assistant: CoreClient) -> None:
+    if m.chat.type != ChatType.PRIVATE or m.from_user is None:
+        return
+    photo = m.photo[-1] if m.photo else m.document
+    if photo.file_size is not None and photo.file_size > MAX_IMAGE_SIZE:
+        await m.answer("Фото должно быть не больше 8 МБ.")
+        return
+    async with temporary_progress(m, "Загружаю фото") as progress:
+        try:
+            data = await m.bot.download(photo)
+            if data is None:
+                raise ValueError("Telegram не вернул файл изображения")
+            with data:
+                image = data.read(MAX_IMAGE_SIZE + 1)
+            if len(image) > MAX_IMAGE_SIZE:
+                await m.answer("Фото должно быть не больше 8 МБ.")
+                return
+            result, confirmation_id = await assistant.answer_photo(
+                image, m.caption or "", m.from_user.id, m.chat.id, progress=progress
+            )
+            await send_answer(m, result, confirmation_id)
+        except CoreActionError as exc:
+            await m.answer(str(exc))
+        except Exception:
+            logger.exception("Ошибка при скачивании или распознавании фотографии")
+            await m.answer("Не удалось обработать фото. Попробуй ещё раз.")
 
 
 @dp.message(F.text)
@@ -386,7 +483,8 @@ async def on_text(m: Message, assistant: CoreClient) -> None:
     if m.text.startswith("/"):
         await cmd_help(m)
         return
-    await reply(m, m.text, assistant)
+    async with temporary_progress(m, "Обрабатываю запрос") as progress:
+        await reply(m, m.text, assistant, progress)
 
 
 def worker_setting(name: str) -> str:
@@ -424,6 +522,7 @@ async def run_bot() -> None:
                      BotCommand(command="help", description="Помощь"),
                      BotCommand(command="version", description="Версия бота"),
                      BotCommand(command="todo", description="Список задач"),
+                     BotCommand(command="shopping", description="Список покупок"),
                      BotCommand(command="settings", description="Настройки"),
                      BotCommand(command="myid", description="Мой Telegram ID"),
                      BotCommand(command="delete_data", description="Удалить мои данные")],
