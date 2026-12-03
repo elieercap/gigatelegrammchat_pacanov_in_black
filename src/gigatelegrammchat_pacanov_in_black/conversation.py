@@ -43,6 +43,7 @@ class ConversationService:
         admin_ids: frozenset[int] = frozenset(),
         user_locks: tuple[asyncio.Lock, ...] | None = None,
         demo_access: bool = False,
+        gmail_owner_id: int | None = None,
         alarms: AlarmStore | None = None,
     ):
         self.assistant = assistant
@@ -51,6 +52,7 @@ class ConversationService:
         self.owner_id = owner_id
         # Демо-режим для жюри: календари и почта демо-аккаунта доступны всем в личном чате.
         self.demo_access = demo_access
+        self.gmail_owner_id = gmail_owner_id
         self.alarms = alarms
         self.admin_ids = admin_ids
         self.user_locks = user_locks or tuple(asyncio.Lock() for _ in range(64))
@@ -130,9 +132,10 @@ class ConversationService:
                 logger.warning("Не удалось свернуть ранний контекст личного чата.")
         history = _recent_history(context.recent)
         allow_calendar = self.has_personal_access(user_id)
+        mail_access = {} if self.gmail_owner_id is None else {"allow_mail": user_id == self.gmail_owner_id}
         result, proposal = await self.assistant.respond(
             text, lists=self.user_tools(user_id), allow_calendar=allow_calendar,
-            history=history, memory=memory, progress=progress,
+            history=history, memory=memory, progress=progress, **mail_access,
         )
         response: dict[str, object] = {"result": result}
         if isinstance(proposal, CalendarProposal) and allow_calendar:

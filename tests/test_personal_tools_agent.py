@@ -152,6 +152,27 @@ class PersonalToolsAgentTests(IsolatedAsyncioTestCase):
         await self.conversation(demo_access=True).answer("Есть новые письма?", GUEST, GUEST)
         self.assertTrue({"get_unread_emails", "get_calendar_events"} <= self.offered_tools(1))
 
+    async def test_demo_guest_cannot_access_gmail_oauth(self) -> None:
+        from gigatelegrammchat_pacanov_in_black.gmail import GmailMailTools
+
+        values = {
+            "LLM_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "test-key",
+            "ASSISTANT_OWNER_ID": str(OWNER), "ASSISTANT_DEMO_ACCESS": "true",
+            "GMAIL_OAUTH_CLIENT_ID": "web-id", "GMAIL_OAUTH_CLIENT_SECRET": "web-secret",
+            "GMAIL_OAUTH_REFRESH_TOKEN": "refresh",
+            "CALENDAR_MCP_URL": "https://calendar.example/mcp", "CALENDAR_MCP_OWNER_ID": str(GUEST),
+        }
+        self.runtime.model_client = await self.enterAsyncContext(httpx.AsyncClient())
+        with patch("gigatelegrammchat_pacanov_in_black.core.LLMBackend", return_value=self.backend):
+            self.runtime.configure_assistant(values)
+        conversation = self.runtime.conversation
+        self.assertIsInstance(conversation.assistant._mail, GmailMailTools)
+        self.backend.chat.return_value = final("Ответ.")
+        await conversation.answer("Есть новые письма?", GUEST, GUEST)
+        await conversation.answer("Есть новые письма?", OWNER, OWNER)
+        self.assertNotIn("get_unread_emails", self.offered_tools(0))
+        self.assertIn("get_unread_emails", self.offered_tools(1))
+
     async def test_demo_confirmation_belongs_to_requesting_user(self) -> None:
         self.backend.chat.side_effect = [tool_call("cancel_calendar_event", {"event_id": "work:w1"})]
         conversation = self.conversation(demo_access=True)
