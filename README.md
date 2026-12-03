@@ -204,6 +204,14 @@ Telegram открывает мини-приложения только по HTTP
 
 Без `SITE_PORT` деплой, как и раньше, назначает случайный порт, а без `WEBAPP_URL` кнопка мини-приложения не появляется.
 
+**Если на сервере уже есть nginx с HTTPS** (как на `sber.mvt25.ru`), Caddy не нужен. Скопируйте [`deploy/miniapp-location.conf`](deploy/miniapp-location.conf) в `/etc/nginx/conf.d/includes/` и подключите его в том же HTTPS-блоке, что и маршруты админки:
+
+```nginx
+include /etc/nginx/conf.d/includes/miniapp-location.conf;
+```
+
+Проверьте конфигурацию командой `nginx -t` внутри контейнера nginx и перечитайте её командой `nginx -s reload`. Затем задайте `WEBAPP_URL=https://sber.mvt25.ru/app` в окружении, чьё ядро стоит за `$gigabot_upstream`, и перезапустите деплой. Мини-приложение проверяет подпись токеном бота этого ядра, поэтому открывать его нужно из того же бота.
+
 **Локальная проверка** без сервера: временный HTTPS-адрес даёт `cloudflared tunnel --url http://127.0.0.1:8765 --http-host-header 127.0.0.1`. Полученный адрес `https://….trycloudflare.com/app` впишите в `WEBAPP_URL` локального `.env` и перезапустите бота.
 
 ## Ограничение тематики
