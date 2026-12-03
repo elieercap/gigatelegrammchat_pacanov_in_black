@@ -1,0 +1,127 @@
+"""Внутренние эндпоинты Telegram-воркера."""
+
+import asyncio
+import base64
+import logging
+import secrets
+from collections.abc import Callable
+from sqlite3 import Error as SQLiteError
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, HTTPException, Request
+from openai import APIError, APITimeoutError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
+
+from .conversation import ConversationService
+
+logger = logging.getLogger(__name__)
+ASSISTANT_PATH = "/api/assistant"
+MAX_AUDIO_SIZE = 20 * 1024 * 1024
+MAX_ENCODED_AUDIO_SIZE = 4 * ((MAX_AUDIO_SIZE + 2) // 3)
+MAX_BODY_SIZE = MAX_ENCODED_AUDIO_SIZE + 1024
+
+
+class AnswerRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["answer"]
+    text: str = Field(min_length=1, max_length=65_536)
+    user_id: int | None = Field(default=None, gt=0, strict=True)
+    chat_id: int | None = Field(default=None, strict=True)
+
+    @model_validator(mode="after")
+    def validate_identity(self) -> "AnswerRequest":
+        if (self.user_id is None) != (self.chat_id is None) or self.chat_id == 0:
+            raise ValueError("Укажите пользователя и чат вместе.")
+        return self
+
+
+class TranscribeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["transcribe"]
+    audio: str = Field(min_length=1, max_length=MAX_ENCODED_AUDIO_SIZE)
+
+
+class UserRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    user_id: int = Field(gt=0, strict=True)
+    chat_id: int = Field(strict=True)
+
+
+class ConfirmationRequest(UserRequest):
+    action: Literal["confirm", "cancel"]
+    confirmation_id: str = Field(pattern=r"^[A-Za-z0-9_-]{36}$")
+
+
+class DeleteDataRequest(UserRequest):
+    action: Literal["delete_data"]
+
+
+AssistantRequest = TypeAdapter(Annotated[
+    AnswerRequest | TranscribeRequest | ConfirmationRequest | DeleteDataRequest,
+    Field(discriminator="action"),
+])
+
+
+async def parse_request(request: Request):
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_BODY_SIZE:
+            raise HTTPException(413, "Запрос слишком большой.")
+        body.extend(chunk)
+    try:
+        return AssistantRequest.validate_json(body)
+    except ValidationError:
+        raise HTTPException(422, "Проверьте формат запроса к ассистенту.") from None
+
+
+def decode_audio(encoded: str) -> bytes:
+    try:
+        audio = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise HTTPException(422, "Проверьте кодировку аудио.") from None
+    if not 0 < len(audio) <= MAX_AUDIO_SIZE:
+        raise HTTPException(413, "Недопустимый размер аудио.")
+    return audio
+
+
+def create_assistant_router(
+    token: str,
+    get_conversation: Callable[[], ConversationService | None],
+) -> APIRouter:
+    router = APIRouter()
+    expected_token = f"Bearer {token}".encode()
+
+    @router.post(ASSISTANT_PATH)
+    async def assistant_action(request: Request) -> dict[str, str]:
+        authorization = request.headers.get("Authorization", "").encode()
+        if not secrets.compare_digest(authorization, expected_token):
+            raise HTTPException(401, "Требуется доступ к ядру.", headers={"WWW-Authenticate": "Bearer"})
+        payload = await parse_request(request)
+        service = get_conversation()
+        if service is None:
+            raise HTTPException(503, "Настройте провайдера модели.")
+
+        try:
+            async with asyncio.timeout(45):
+                if isinstance(payload, AnswerRequest):
+                    return await service.answer(payload.text, payload.user_id, payload.chat_id)
+                if isinstance(payload, ConfirmationRequest):
+                    result = await service.resolve(
+                        payload.action, payload.confirmation_id, payload.user_id, payload.chat_id
+                    )
+                elif isinstance(payload, DeleteDataRequest):
+                    result = await service.delete_data(payload.user_id, payload.chat_id)
+                else:
+                    result = await service.transcribe(decode_audio(payload.audio))
+        except (APITimeoutError, TimeoutError):
+            logger.warning("Ассистент не ответил вовремя.")
+            raise HTTPException(504, "Ассистент не ответил вовремя.") from None
+        except APIError as exc:
+            logger.warning("Ошибка провайдера модели: %s", type(exc).__name__)
+            raise HTTPException(502, "Провайдер модели недоступен.") from None
+        except SQLiteError:
+            logger.warning("База данных ассистента недоступна.")
+            raise HTTPException(503, "База данных ассистента недоступна.") from None
+        return {"result": result}
+
+    return router

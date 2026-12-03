@@ -70,6 +70,20 @@ uv run --locked gigatelegrammchat-pacanov-in-black
 
 Бэкенд Сбера использует API конкурса `https://contest.ctai.dev/v1`. Добавьте ключ команды в локальный или серверный `.env` и задайте `LLM_PROVIDER=gigachat`. Чат-модель можно изменить через `GIGACHAT_MODEL`. Существующий `MODEL` читается, если `GIGACHAT_MODEL` не задана.
 
+## Календарь через MCP
+
+Укажите в `.env` адрес календарного сервера Streamable HTTP в `CALENDAR_MCP_URL`, числовой Telegram ID владельца в `CALENDAR_MCP_OWNER_ID` и, если сервер требует Bearer-токен, `CALENDAR_MCP_TOKEN`. Сервер должен предоставлять нужные инструменты `get_calendar_events`, `create_calendar_event`, `reschedule_calendar_event` и `cancel_calendar_event`. Ядро подключается к этому серверу через официальный MCP Python SDK. [Пример клиента](https://github.com/modelcontextprotocol/python-sdk/blob/v1.30.0/src/mcp/client/streamable_http.py)
+
+Календарь доступен владельцу в личном чате с ботом. Ассистент может прочитать события сразу. При запросе на создание, перенос или отмену он показывает параметры операции и кнопки «Подтвердить» и «Отменить». Запись выполняется только после подтверждения. Подтверждение одноразовое и действует до 10 минут. При перенастройке ядра отправьте запрос заново.
+
+## Сессии и история
+
+SQLite хранит сессии личных чатов, текст сообщений, расшифровки голосовых, ответы и ожидающие действия. Содержимое шифруется Fernet, идентификаторы Telegram заменяются HMAC. Для локального запуска база и закрытый ключ создаются в `.data/`. В Docker они сохраняются в томе `assistant-data` при пересоздании контейнера. Ключ нужен для чтения ранее сохранённых записей.
+
+В админке в разделе «База данных» видны только состояние SQLite и общие счётчики. Доступ к этому разделу защищён паролем администратора.
+
+В личном чате отправьте `/delete_data`, затем `/delete_data confirm`, чтобы удалить свои сессии, историю, списки и ожидающие действия из SQLite.
+
 ## Проверка API конкурса
 
 Добавьте ключ команды в `TEAM_KEY` в своём `.env`. Скрипт проверяет квоту, список моделей, чат, вызов инструментов, синтез и распознавание речи.
@@ -96,7 +110,10 @@ docker compose run --rm --build gigabot python -m gigatelegrammchat_pacanov_in_b
 | --- | --- |
 | `src/gigatelegrammchat_pacanov_in_black/core.py` | Точка входа, HTTP API, ресурсы и запуск Telegram-воркера |
 | `src/gigatelegrammchat_pacanov_in_black/bot.py`, `core_client.py` | Дочерний процесс Telegram и его HTTP-клиент ядра |
-| `src/gigatelegrammchat_pacanov_in_black/assistant.py` | Прикладной сервис ассистента, промпт и обработка текста и аудио через бэкенд |
+| `src/gigatelegrammchat_pacanov_in_black/assistant_router.py` | Внутренние эндпоинты для запросов Telegram-воркера |
+| `src/gigatelegrammchat_pacanov_in_black/assistant.py`, `conversation.py` | Работа с моделью, сессиями и подтверждениями |
+| `src/gigatelegrammchat_pacanov_in_black/repository.py` | Схема SQLite, шифрование, хранение и удаление данных |
+| `src/gigatelegrammchat_pacanov_in_black/calendar_mcp.py` | Клиент календарного сервера MCP |
 | `src/gigatelegrammchat_pacanov_in_black/backends.py` | Чат и распознавание речи через выбранный бэкенд |
 | `src/gigatelegrammchat_pacanov_in_black/check_api.py` | Проверка API конкурса |
 | `src/gigatelegrammchat_pacanov_in_black/site/` | Админка на HTML и Tailwind CSS, настройки и супервизор бота |
@@ -108,10 +125,10 @@ docker compose run --rm --build gigabot python -m gigatelegrammchat_pacanov_in_b
 ## План работ по ТЗ
 
 - [x] Каркас бота. Текстовые и голосовые сообщения обрабатываются через выбранный бэкенд. Команды `/start` и `/help` готовы.
-- [ ] Цикл агента. Модель выбирает инструмент, код его выполняет, модель формирует ответ. Ограничение — пять шагов.
+- [x] Цикл вызова календарных инструментов MCP. Ограничение — пять вызовов за запрос.
 - [ ] Списки `ShoppingList` и `TodoList` в SQLite. Добавление, удаление, отметка о выполнении и просмотр.
 - [ ] Чтение рабочего и семейного календарей на сегодня, завтра и неделю.
-- [ ] Создание, перенос и отмена событий с подтверждением кнопками.
+- [x] Шлюз подтверждения кнопками для создания, переноса и отмены события через настроенный MCP-сервер.
 - [ ] Объединение событий двух календарей в коде, сортировка по времени и пометки `[Работа]` и `[Семья]`.
 - [ ] Чтение непрочитанных писем Gmail или Яндекс Почты через IMAP. Модели передаются только отправитель, тема, дата и сниппет.
 - [ ] Будильник `set_alarm` и напоминания за 30 минут до события через APScheduler, без повторной отправки.
@@ -171,6 +188,8 @@ docker compose run --rm --build gigabot python -m gigatelegrammchat_pacanov_in_b
 | `LLM_PROVIDER` | Переменная | `openrouter` по умолчанию или `gigachat` |
 | `OPENROUTER_MODEL`, `OPENROUTER_TRANSCRIPTION_MODEL` | Переменные | Необязательные модели OpenRouter для чата и распознавания речи |
 | `GIGACHAT_MODEL` | Переменная | Необязательная чат-модель GigaChat |
+| `CALENDAR_MCP_URL`, `CALENDAR_MCP_OWNER_ID` | Переменные | Адрес MCP-сервера и Telegram ID владельца |
+| `CALENDAR_MCP_TOKEN` | Секрет | Bearer-токен календарного сервера, если требуется |
 
 Если ключ для деплоя ещё не создан, сгенерируйте пару на рабочем компьютере.
 

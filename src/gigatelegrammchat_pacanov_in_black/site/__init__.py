@@ -32,6 +32,8 @@ def create_router(
     restart_bot: Callable[[dict[str, str]], Awaitable[dict]],
     restart_core: Callable[[], Awaitable[None]],
     log_entries: Callable[[], list[str]],
+    *,
+    database_status: Callable[[], Awaitable[dict]] | None = None,
 ) -> APIRouter:
     basic = HTTPBasic(realm="Telegram bot admin")
 
@@ -67,6 +69,21 @@ def create_router(
     @router.get("/api/logs")
     async def logs() -> dict[str, list[str]]:
         return {"entries": log_entries()}
+
+    @router.get("/api/database")
+    async def get_database_status() -> dict[str, str | int]:
+        summary = await database_status() if database_status is not None else {}
+        if summary.get("status") != "ok":
+            return {"status": "unavailable"}
+        return {
+            "status": "ok",
+            "users": summary["users"],
+            "sessions": summary["sessions"],
+            "messages": summary["messages"],
+            "pending_confirmations": summary["pending_confirmations"],
+            "shopping_items": summary["shopping_items"],
+            "todo_items": summary["todo_items"],
+        }
 
     @router.post("/api/restart", dependencies=[Depends(check_admin_request)])
     async def restart(payload: RestartRequest) -> dict:

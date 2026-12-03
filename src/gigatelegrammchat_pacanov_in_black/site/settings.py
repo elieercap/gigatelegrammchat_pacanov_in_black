@@ -12,7 +12,8 @@ PROVIDER_KEYS = {"openrouter": "OPENROUTER_API_KEY", "gigachat": "TEAM_KEY"}
 SECRETS = ("BOT_TOKEN", *PROVIDER_KEYS.values())
 MODELS = ("OPENROUTER_MODEL", "OPENROUTER_TRANSCRIPTION_MODEL", "GIGACHAT_MODEL")
 FIELDS = (*SECRETS, "LLM_PROVIDER", *MODELS)
-READ_FIELDS = (*FIELDS, "MODEL")
+CALENDAR_FIELDS = ("CALENDAR_MCP_URL", "CALENDAR_MCP_OWNER_ID", "CALENDAR_MCP_TOKEN")
+READ_FIELDS = (*FIELDS, "MODEL", *CALENDAR_FIELDS)
 
 
 class SettingsError(ValueError):
@@ -76,7 +77,7 @@ def apply_settings(path: Path, updates: dict[str, str]) -> dict[str, str]:
 
 def bot_environment(token: str, core_url: str, core_token: str) -> dict[str, str]:
     env = os.environ.copy()
-    for name in (*SECRETS, "SITE_ADMIN_PASSWORD"):
+    for name in (*SECRETS, *CALENDAR_FIELDS, "SITE_ADMIN_PASSWORD", "DATA_DB_PATH"):
         env.pop(name, None)
     env.update(
         BOT_TOKEN=token,

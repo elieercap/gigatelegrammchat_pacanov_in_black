@@ -6,10 +6,16 @@ from dataclasses import dataclass, field
 
 import httpx
 from openai import AsyncOpenAI
+from openai.types.chat import (
+    ChatCompletionFunctionToolParam,
+    ChatCompletionMessage,
+    ChatCompletionMessageParam,
+)
 
 GIGACHAT_BASE_URL = "https://contest.ctai.dev/v1"
 GIGACHAT_ASR_MODEL = "GigaChat/GigaASR"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+EMPTY_ANSWER = "(пустой ответ модели)"
 
 
 def require_env(name: str, env: Mapping[str, str] | None = None) -> str:
@@ -72,13 +78,24 @@ class LLMBackend:
         )
 
     async def complete(self, system: str, text: str) -> str:
+        message = await self.chat([
+            {"role": "system", "content": system},
+            {"role": "user", "content": text},
+        ])
+        return message.content if message and message.content else EMPTY_ANSWER
+
+    async def chat(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        tools: list[ChatCompletionFunctionToolParam] | None = None,
+    ) -> ChatCompletionMessage | None:
+        options = {"tools": tools} if tools else {}
         response = await self.client.chat.completions.create(
             model=self.config.chat_model,
-            messages=[{"role": "system", "content": system}, {"role": "user", "content": text}],
+            messages=messages,
+            **options,
         )
-        if response.choices and (content := response.choices[0].message.content):
-            return content
-        return "(пустой ответ модели)"
+        return response.choices[0].message if response.choices else None
 
     async def transcribe(self, audio: bytes) -> str:
         response = await self.client.audio.transcriptions.create(

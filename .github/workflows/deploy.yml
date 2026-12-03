@@ -192,6 +192,9 @@ jobs:
           OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL }}
           OPENROUTER_TRANSCRIPTION_MODEL: ${{ vars.OPENROUTER_TRANSCRIPTION_MODEL }}
           GIGACHAT_MODEL: ${{ vars.GIGACHAT_MODEL }}
+          CALENDAR_MCP_URL: ${{ vars.CALENDAR_MCP_URL }}
+          CALENDAR_MCP_OWNER_ID: ${{ vars.CALENDAR_MCP_OWNER_ID }}
+          CALENDAR_MCP_TOKEN: ${{ secrets.CALENDAR_MCP_TOKEN }}
         run: |
           for name in DEPLOY_SSH_KEY DEPLOY_HOST DEPLOY_KNOWN_HOSTS DEPLOY_USER; do
             if [[ -z "${!name}" ]]; then
@@ -225,7 +228,8 @@ jobs:
 
           key, models = providers[provider]
           values = {"LLM_PROVIDER": provider}
-          for name in ("BOT_TOKEN", key, *models):
+          for name in ("BOT_TOKEN", key, *models, "CALENDAR_MCP_URL",
+                       "CALENDAR_MCP_OWNER_ID", "CALENDAR_MCP_TOKEN"):
               value = os.environ[name]
               if any(ord(char) < 32 for char in value):
                   sys.exit(f"::error::{name} должен содержать одну строку без управляющих символов.")

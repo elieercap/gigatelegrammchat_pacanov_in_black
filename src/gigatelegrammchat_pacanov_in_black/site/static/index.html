@@ -32,6 +32,39 @@
       </section>
     </div>
 
+    <section aria-labelledby="database-title" class="card">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 id="database-title" class="font-semibold">База данных SQLite</h2>
+        <p id="database-status" class="text-sm text-stone-600" role="status">Проверяем…</p>
+      </div>
+      <dl id="database-counts" class="mt-2 grid gap-2 sm:grid-cols-3 text-sm" hidden>
+        <div class="rounded-md bg-stone-100 p-2">
+          <dt class="text-stone-600">Ожидают подтверждения</dt>
+          <dd id="pending-confirmations" class="font-semibold"></dd>
+        </div>
+        <div class="rounded-md bg-stone-100 p-2">
+          <dt class="text-stone-600">Покупки</dt>
+          <dd id="shopping-items" class="font-semibold"></dd>
+        </div>
+        <div class="rounded-md bg-stone-100 p-2">
+          <dt class="text-stone-600">Задачи</dt>
+          <dd id="todo-items" class="font-semibold"></dd>
+        </div>
+        <div class="rounded-md bg-stone-100 p-2">
+          <dt class="text-stone-600">Пользователи</dt>
+          <dd id="user-count" class="font-semibold"></dd>
+        </div>
+        <div class="rounded-md bg-stone-100 p-2">
+          <dt class="text-stone-600">Сессии</dt>
+          <dd id="session-count" class="font-semibold"></dd>
+        </div>
+        <div class="rounded-md bg-stone-100 p-2">
+          <dt class="text-stone-600">Сообщения</dt>
+          <dd id="message-count" class="font-semibold"></dd>
+        </div>
+      </dl>
+    </section>
+
     <section aria-labelledby="settings-title" class="card">
       <h2 id="settings-title" class="mb-2 font-semibold">Настройки <code class="ml-1 text-xs font-normal text-stone-600">.env</code></h2>
       <form id="settings-form" method="post" autocomplete="off">

@@ -9,3 +9,6 @@
 **/.env.*
 **/__pycache__
 **/*.py[cod]
+.data/
+*.sqlite3.key
+*.sqlite3-*

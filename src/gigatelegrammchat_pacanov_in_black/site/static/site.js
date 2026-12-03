@@ -8,6 +8,16 @@ const coreStatus = byId("core-status");
 const coreFeedback = byId("core-feedback");
 const restartCoreButton = byId("restart-core");
 const botControls = [byId("settings-fields"), byId("save"), byId("restart")];
+const databaseStatus = byId("database-status");
+const databaseCounts = byId("database-counts");
+const databaseFields = {
+  pending_confirmations: byId("pending-confirmations"),
+  shopping_items: byId("shopping-items"),
+  todo_items: byId("todo-items"),
+  users: byId("user-count"),
+  sessions: byId("session-count"),
+  messages: byId("message-count"),
+};
 const logs = byId("logs");
 const logEntries = byId("log-entries");
 const secrets = ["BOT_TOKEN", "OPENROUTER_API_KEY", "TEAM_KEY"];
@@ -97,6 +107,22 @@ async function refreshStatus() {
   }
 }
 
+async function refreshDatabase() {
+  const requestRevision = revision;
+  const data = await request("database").catch(() => null);
+  if (requestRevision !== revision) return;
+  const available = data?.status === "ok" && Object.keys(databaseFields).every((name) => (
+    Number.isSafeInteger(data[name]) && data[name] >= 0
+  ));
+  setText(databaseStatus, available ? "Доступна" : "Недоступна");
+  databaseCounts.hidden = !available;
+  if (available) {
+    for (const [name, element] of Object.entries(databaseFields)) {
+      setText(element, String(data[name]));
+    }
+  }
+}
+
 async function refreshLogs() {
   if (!logs.open || loadingLogs || busy || document.hidden) return;
   loadingLogs = true;
@@ -178,7 +204,7 @@ function restartCore() {
 }
 
 async function refresh() {
-  if (!busy && !document.hidden) await Promise.all([refreshStatus(), refreshLogs()]);
+  if (!busy && !document.hidden) await Promise.all([refreshStatus(), refreshDatabase(), refreshLogs()]);
   setTimeout(refresh, 5000);
 }
 

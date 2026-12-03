@@ -20,7 +20,8 @@ ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-RUN addgroup -S bot && adduser -S -G bot bot
+RUN addgroup -S bot && adduser -S -G bot bot \
+    && install -d -m 700 -o bot -g bot /home/bot-data
 COPY --from=builder /app/.venv /app/.venv
 USER bot
 WORKDIR /home/bot

@@ -2,7 +2,6 @@
 
 import argparse
 import asyncio
-import base64
 import logging
 import os
 import secrets
@@ -10,19 +9,22 @@ import sys
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Literal
+from sqlite3 import Error as SQLiteError
+from time import time
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from openai import APIError, APITimeoutError
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .assistant import AssistantService
+from .assistant_router import ASSISTANT_PATH, create_assistant_router
 from .backends import BackendConfig, LLMBackend
+from .calendar_mcp import CalendarMCP
+from .conversation import ConversationService
+from .repository import SQLiteRepository
 from .site import create_router
 from .site.journal import Journal
 from .site.process import BotProcess
@@ -38,42 +40,26 @@ from .site.settings import (
 
 app_logger = logging.getLogger(__package__)
 logger = app_logger.getChild("core")
-ASSISTANT_PATH = "/api/assistant"
-MAX_AUDIO_SIZE = 20 * 1024 * 1024
-MAX_ENCODED_AUDIO_SIZE = 4 * ((MAX_AUDIO_SIZE + 2) // 3)
-MAX_BODY_SIZE = MAX_ENCODED_AUDIO_SIZE + 1024
-
-
-class AnswerRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    action: Literal["answer"]
-    text: str = Field(min_length=1, max_length=65_536)
-
-
-class TranscribeRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    action: Literal["transcribe"]
-    audio: str = Field(min_length=1, max_length=MAX_ENCODED_AUDIO_SIZE)
-
-
-AssistantRequest = TypeAdapter(
-    Annotated[AnswerRequest | TranscribeRequest, Field(discriminator="action")]
-)
 
 
 class CoreRuntime:
-    def __init__(self, env_path: Path):
+    def __init__(self, env_path: Path, database_path: Path | None = None):
         self.journal = Journal()
         self.bot = BotProcess(env_path.absolute().parent, self.journal.bot_line)
         self.env_path = env_path.resolve()
         self.bot_url = ""
         self.bot_token = secrets.token_urlsafe(32)
         self.instance = secrets.token_hex(8)
-        self.assistant: AssistantService | None = None
+        self.repository = SQLiteRepository(
+            database_path or self.env_path.parent / ".data" / "assistant.sqlite3"
+        )
+        self.conversation: ConversationService | None = None
+        self.user_locks = tuple(asyncio.Lock() for _ in range(64))
         self.settings_lock = asyncio.Lock()
 
     @asynccontextmanager
     async def lifespan(self, _app: FastAPI):
+        await asyncio.to_thread(self.repository.initialize)
         async with httpx.AsyncClient() as client:
             self.model_client = client
             app_logger.addHandler(self.journal)
@@ -100,8 +86,32 @@ class CoreRuntime:
             config = BackendConfig.from_env(values)
         except ValueError as exc:
             raise SettingsError(str(exc)) from None
-        self.assistant = AssistantService(LLMBackend(config, http_client=self.model_client))
+        calendar = None
+        owner_id = None
+        calendar_url = values.get("CALENDAR_MCP_URL", "")
+        if calendar_url:
+            try:
+                configured_owner = int(values.get("CALENDAR_MCP_OWNER_ID", ""))
+                if configured_owner <= 0:
+                    raise ValueError
+                calendar = CalendarMCP(
+                    calendar_url, values.get("CALENDAR_MCP_TOKEN", "")
+                )
+                owner_id = configured_owner
+            except ValueError:
+                logger.warning("Календарь выключен. Проверьте CALENDAR_MCP_URL и CALENDAR_MCP_OWNER_ID.")
+        assistant = AssistantService(LLMBackend(config, http_client=self.model_client), calendar)
+        self.conversation = ConversationService(
+            assistant, self.repository, owner_id, user_locks=self.user_locks
+        )
         logger.info("Провайдер модели настроен (%s).", config.provider)
+
+    async def database_status(self) -> dict:
+        try:
+            return await asyncio.to_thread(self.repository.status, time())
+        except SQLiteError:
+            logger.warning("Не удалось получить состояние базы данных.")
+            return {"status": "unavailable"}
 
     async def start_bot(self, values: dict[str, str]) -> None:
         await self.bot.restart(bot_environment(values["BOT_TOKEN"], self.bot_url, self.bot_token))
@@ -137,27 +147,18 @@ class CoreRuntime:
             return self.status_data(values)
 
 
-async def parse_assistant_request(request: Request) -> AnswerRequest | TranscribeRequest:
-    body = bytearray()
-    async for chunk in request.stream():
-        if len(body) + len(chunk) > MAX_BODY_SIZE:
-            raise HTTPException(413, "Запрос слишком большой.")
-        body.extend(chunk)
-    try:
-        return AssistantRequest.validate_json(body)
-    except ValidationError:
-        raise HTTPException(422, "Проверьте формат запроса к ассистенту.") from None
-
-
 def create_app(
     runtime: CoreRuntime, password: str, restart_core: Callable[[], Awaitable[None]]
 ) -> FastAPI:
     app = FastAPI(lifespan=runtime.lifespan, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
     app.include_router(
-        create_router(password, runtime.status, runtime.restart_bot, restart_core, runtime.journal.entries)
+        create_router(
+            password, runtime.status, runtime.restart_bot, restart_core, runtime.journal.entries,
+            database_status=runtime.database_status,
+        )
     )
-    expected_token = f"Bearer {runtime.bot_token}".encode()
+    app.include_router(create_assistant_router(runtime.bot_token, lambda: runtime.conversation))
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request: Request, _error: RequestValidationError) -> JSONResponse:
@@ -177,36 +178,6 @@ def create_app(
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.post(ASSISTANT_PATH)
-    async def assistant_action(request: Request) -> dict[str, str]:
-        authorization = request.headers.get("Authorization", "").encode()
-        if not secrets.compare_digest(authorization, expected_token):
-            raise HTTPException(401, "Требуется доступ к ядру.", headers={"WWW-Authenticate": "Bearer"})
-        payload = await parse_assistant_request(request)
-        assistant = runtime.assistant
-        if assistant is None:
-            raise HTTPException(503, "Настройте провайдера модели.")
-
-        try:
-            async with asyncio.timeout(45):
-                if isinstance(payload, AnswerRequest):
-                    result = await assistant.answer(payload.text)
-                else:
-                    try:
-                        audio = base64.b64decode(payload.audio, validate=True)
-                    except ValueError:
-                        raise HTTPException(422, "Проверьте кодировку аудио.") from None
-                    if not 0 < len(audio) <= MAX_AUDIO_SIZE:
-                        raise HTTPException(413, "Недопустимый размер аудио.")
-                    result = await assistant.transcribe(audio)
-        except (APITimeoutError, TimeoutError):
-            logger.warning("Провайдер модели не ответил вовремя.")
-            raise HTTPException(504, "Провайдер модели не ответил вовремя.") from None
-        except APIError as exc:
-            logger.warning("Ошибка провайдера модели: %s", type(exc).__name__)
-            raise HTTPException(502, "Провайдер модели недоступен.") from None
-        return {"result": result}
-
     return app
 
 
@@ -219,7 +190,8 @@ def main() -> None:
     if not password.isascii():
         parser.error("SITE_ADMIN_PASSWORD должен содержать только символы ASCII.")
     logging.basicConfig(level=logging.INFO)
-    runtime = CoreRuntime(Path(".env"))
+    database_path = os.getenv("DATA_DB_PATH")
+    runtime = CoreRuntime(Path(".env"), Path(database_path) if database_path else None)
     restarting = False
 
     async def restart_core() -> None:
