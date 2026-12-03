@@ -19,11 +19,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .alarms import AlarmStore, Scheduler, SchedulerContext, TelegramNotifier
 from .assistant import AssistantService
 from .assistant_router import ASSISTANT_PATH, create_assistant_router
 from .backends import BackendConfig, LLMBackend
 from .calendar_mcp import CalendarMCP
 from .conversation import ConversationService
+from .google_calendar import GoogleCalendarTools
+from .mail_imap import ImapMailTools
 from .repository import SQLiteRepository
 from .site import create_router
 from .site.journal import Journal
@@ -56,16 +59,21 @@ class CoreRuntime:
             database_path or self.env_path.parent / ".data" / "assistant.sqlite3"
         )
         self.conversation: ConversationService | None = None
+        self.alarm_store = AlarmStore(self.repository)
+        self.notifier: TelegramNotifier | None = None
+        self.scheduler = Scheduler(self.alarm_store, self.scheduler_context)
         self.user_locks = tuple(asyncio.Lock() for _ in range(64))
         self.settings_lock = asyncio.Lock()
 
     @asynccontextmanager
     async def lifespan(self, _app: FastAPI):
         await asyncio.to_thread(self.repository.initialize)
+        await asyncio.to_thread(self.alarm_store.initialize)
         async with httpx.AsyncClient() as client:
             self.model_client = client
             app_logger.addHandler(self.journal)
             maintenance = asyncio.create_task(self.clean_expired_data())
+            scheduler = asyncio.create_task(self.scheduler.run())
             try:
                 try:
                     values = await asyncio.to_thread(read_settings, self.env_path)
@@ -80,14 +88,28 @@ class CoreRuntime:
                 yield
             finally:
                 maintenance.cancel()
+                scheduler.cancel()
                 try:
                     with suppress(asyncio.CancelledError):
                         await maintenance
+                    with suppress(asyncio.CancelledError):
+                        await scheduler
                 finally:
                     try:
                         await self.bot.stop()
                     finally:
                         app_logger.removeHandler(self.journal)
+
+    def scheduler_context(self) -> SchedulerContext | None:
+        conversation = self.conversation
+        if conversation is None:
+            return None
+        return SchedulerContext(
+            notifier=self.notifier,
+            calendar=getattr(conversation.assistant, "calendar", None),
+            owner_id=conversation.owner_id,
+            has_access=conversation.has_personal_access,
+        )
 
     async def clean_expired_data(self) -> None:
         while True:
@@ -107,7 +129,9 @@ class CoreRuntime:
         calendar_url = values.get("CALENDAR_MCP_URL", "")
         if calendar_url:
             try:
-                configured_owner = int(values.get("CALENDAR_MCP_OWNER_ID", ""))
+                configured_owner = int(
+                    values.get("CALENDAR_MCP_OWNER_ID", "") or values.get("ASSISTANT_OWNER_ID", "")
+                )
                 if configured_owner <= 0:
                     raise ValueError
                 calendar = CalendarMCP(
@@ -116,16 +140,50 @@ class CoreRuntime:
                 owner_id = configured_owner
             except ValueError:
                 logger.warning("Календарь выключен. Проверьте CALENDAR_MCP_URL и CALENDAR_MCP_OWNER_ID.")
+        calendar, mail, owner_id, demo_access = self.configure_personal_tools(values, calendar, owner_id)
         try:
             admin_ids = parse_telegram_admin_ids(values.get(TELEGRAM_ADMIN_IDS, ""))
         except ValueError:
             admin_ids = frozenset()
             logger.warning("Проверьте TELEGRAM_ADMIN_IDS. Администрирование в Telegram выключено.")
-        assistant = AssistantService(LLMBackend(config, http_client=self.model_client), calendar)
+        assistant = AssistantService(LLMBackend(config, http_client=self.model_client), calendar, mail)
         self.conversation = ConversationService(
-            assistant, self.repository, owner_id, admin_ids=admin_ids, user_locks=self.user_locks
+            assistant, self.repository, owner_id, admin_ids=admin_ids, user_locks=self.user_locks,
+            demo_access=demo_access, alarms=self.alarm_store,
         )
+        bot_token = values.get("BOT_TOKEN", "").strip()
+        self.notifier = TelegramNotifier(bot_token, self.model_client) if bot_token else None
         logger.info("Провайдер модели настроен (%s).", config.provider)
+
+    def configure_personal_tools(
+        self, values: dict[str, str], calendar: object | None, owner_id: int | None
+    ) -> tuple[object | None, ImapMailTools | None, int | None, bool]:
+        """Google-календари, почта IMAP и правило доступа к ним."""
+        demo_access = values.get("ASSISTANT_DEMO_ACCESS", "").strip().lower() in {"1", "true", "yes", "on"}
+        owner_text = values.get("ASSISTANT_OWNER_ID", "").strip()
+        if owner_id is None and owner_text:
+            if owner_text.isdigit() and int(owner_text) > 0:
+                owner_id = int(owner_text)
+            else:
+                logger.warning("ASSISTANT_OWNER_ID должен быть числовым Telegram ID.")
+        if calendar is None and values.get("GOOGLE_SERVICE_ACCOUNT_JSON", ""):
+            try:
+                calendar = GoogleCalendarTools.from_settings(values, self.model_client)
+                logger.info("Google-календари подключены: %s.", ", ".join(calendar.calendars))
+            except ValueError as exc:
+                logger.warning("Google-календари выключены. %s", exc)
+        mail = None
+        if any(values.get(name, "") for name in ("MAIL_IMAP_HOST", "MAIL_IMAP_USER", "MAIL_IMAP_PASSWORD")):
+            try:
+                mail = ImapMailTools.from_settings(values)
+                logger.info("Почта IMAP подключена (%s).", mail.host)
+            except ValueError as exc:
+                logger.warning("Почта выключена. %s", exc)
+        if (calendar is not None or mail is not None) and owner_id is None and not demo_access:
+            logger.warning(
+                "Календари и почта никому не доступны: задайте ASSISTANT_OWNER_ID или ASSISTANT_DEMO_ACCESS=true."
+            )
+        return calendar, mail, owner_id, demo_access
 
     async def database_status(self) -> dict:
         try:

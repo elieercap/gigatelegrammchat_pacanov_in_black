@@ -1,0 +1,186 @@
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import IsolatedAsyncioTestCase
+from zoneinfo import ZoneInfo
+
+from gigatelegrammchat_pacanov_in_black.agent_protocol import Stage
+from gigatelegrammchat_pacanov_in_black.alarms import (
+    MAX_ALARMS_PER_USER,
+    AlarmStore,
+    Scheduler,
+    SchedulerContext,
+    UserAlarmTools,
+)
+from gigatelegrammchat_pacanov_in_black.google_calendar import Event
+from gigatelegrammchat_pacanov_in_black.repository import SQLiteRepository
+
+TZ = ZoneInfo("Asia/Yakutsk")
+NOW = datetime(2026, 12, 3, 9, 0, tzinfo=TZ)  # четверг
+OWNER, GUEST, STRANGER = 101, 202, 303
+
+
+class FakeNotifier:
+    def __init__(self) -> None:
+        self.sent: list[tuple[int, str]] = []
+        self.result: bool | None = True
+
+    async def send(self, chat_id: int, text: str) -> bool | None:
+        if self.result:
+            self.sent.append((chat_id, text))
+        return self.result
+
+
+class FakeCalendar:
+    def __init__(self) -> None:
+        self.events: list[Event] = []
+
+    async def upcoming(self, start: datetime, end: datetime) -> list[Event]:
+        return [event for event in self.events if start <= event.start < end or event.all_day]
+
+
+def event(event_id: str, minutes: int, title: str = "Созвон", calendar: str = "work", all_day: bool = False) -> Event:
+    start = NOW + timedelta(minutes=minutes)
+    return Event(calendar, event_id, title, start, start + timedelta(hours=1), all_day)
+
+
+class AlarmTests(IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        self.database = directory / "assistant.sqlite3"
+        self.repository = SQLiteRepository(self.database)
+        self.repository.initialize()
+        self.store = AlarmStore(self.repository)
+        self.store.initialize()
+        self.now = NOW
+        self.tools = UserAlarmTools(self.store, OWNER, OWNER, reminders=True, now=lambda: self.now)
+        self.notifier = FakeNotifier()
+        self.calendar = FakeCalendar()
+        self.demo = False
+        self.clock = NOW.timestamp()
+        self.scheduler = Scheduler(self.store, self.context, clock=lambda: self.clock)
+
+    def context(self) -> SchedulerContext:
+        return SchedulerContext(
+            notifier=self.notifier, calendar=self.calendar, owner_id=OWNER,
+            has_access=lambda user_id: self.demo or user_id == OWNER,
+        )
+
+    async def call(self, name: str, arguments: dict, tools: UserAlarmTools | None = None) -> tuple[dict, str]:
+        result, report = await (tools or self.tools).call(name, arguments)
+        return json.loads(result), report
+
+    async def test_set_alarm_parses_time_date_and_minutes(self) -> None:
+        data, report = await self.call("set_alarm", {"time": "07:00"})
+        self.assertEqual(data["when"], "пт 04.12 07:00", "утреннее время уже прошло — завтра")
+        self.assertEqual(report, f"⏰ Будильник #{data['alarm_id']} поставлен на пт 04.12 07:00.")
+        data, _ = await self.call("set_alarm", {"time": "21:30", "text": "Выпить таблетку"})
+        self.assertEqual(data["when"], "чт 03.12 21:30")
+        data, _ = await self.call("set_alarm", {"in_minutes": 5})
+        self.assertEqual(data["when"], "чт 03.12 09:05")
+        data, report = await self.call("set_alarm", {"time": "08:00", "date": "2026-12-01"})
+        self.assertFalse(data["ok"])
+        self.assertIn("уже прошло", report)
+        data, report = await self.call("set_alarm", {})
+        self.assertFalse(data["ok"])
+
+        data, report = await self.call("get_alarms", {})
+        self.assertEqual([alarm["when"] for alarm in data["alarms"]],
+                         ["чт 03.12 09:05", "чт 03.12 21:30", "пт 04.12 07:00"])
+        self.assertIn("Выпить таблетку", report)
+        self.assertEqual(self.tools.stage("set_alarm"), Stage.ALARM)
+        self.assertNotIn("Выпить таблетку".encode(), self.database.read_bytes(), "текст зашифрован")
+
+    async def test_cancel_only_own_alarm_and_limit(self) -> None:
+        data, _ = await self.call("set_alarm", {"in_minutes": 10})
+        stranger = UserAlarmTools(self.store, STRANGER, STRANGER, reminders=False, now=lambda: self.now)
+        result, report = await self.call("cancel_alarm", {"alarm_id": data["alarm_id"]}, stranger)
+        self.assertFalse(result["ok"])
+        result, report = await self.call("cancel_alarm", {"alarm_id": data["alarm_id"]})
+        self.assertTrue(result["ok"])
+        self.assertEqual(report, f"Будильник #{data['alarm_id']} отменён.")
+        for _ in range(MAX_ALARMS_PER_USER):
+            await self.call("set_alarm", {"in_minutes": 30})
+        result, report = await self.call("set_alarm", {"in_minutes": 30})
+        self.assertFalse(result["ok"])
+        self.assertIn(str(MAX_ALARMS_PER_USER), report)
+
+    async def test_reminder_tool_only_with_calendar_access(self) -> None:
+        names = {tool["name"] for tool in self.tools.descriptors}
+        self.assertIn("set_event_reminders", names)
+        guest = UserAlarmTools(self.store, GUEST, GUEST, reminders=False)
+        self.assertNotIn("set_event_reminders", {tool["name"] for tool in guest.descriptors})
+
+    async def test_alarm_fires_once_at_its_time(self) -> None:
+        await self.call("set_alarm", {"in_minutes": 5, "text": "Позвонить маме"})
+        self.clock = (NOW + timedelta(minutes=4)).timestamp()
+        await self.scheduler.send_alarms(self.context(), self.clock)
+        self.assertEqual(self.notifier.sent, [])
+        self.clock = (NOW + timedelta(minutes=5, seconds=10)).timestamp()
+        await self.scheduler.send_alarms(self.context(), self.clock)
+        await self.scheduler.send_alarms(self.context(), self.clock + 15)
+        self.assertEqual(self.notifier.sent, [(OWNER, "⏰ Будильник: Позвонить маме (09:05)")])
+        data, _ = await self.call("get_alarms", {})
+        self.assertEqual(data["alarms"], [])
+
+    async def test_temporary_failure_retries_and_permanent_failure_does_not(self) -> None:
+        await self.call("set_alarm", {"in_minutes": 1})
+        self.clock = (NOW + timedelta(minutes=1)).timestamp()
+        self.notifier.result = None
+        await self.scheduler.send_alarms(self.context(), self.clock)
+        self.notifier.result = True
+        await self.scheduler.send_alarms(self.context(), self.clock + 15)
+        self.assertEqual(len(self.notifier.sent), 1)
+
+        await self.call("set_alarm", {"in_minutes": 2})
+        self.clock = (NOW + timedelta(minutes=2)).timestamp()
+        self.notifier.result = False
+        await self.scheduler.send_alarms(self.context(), self.clock)
+        self.notifier.result = True
+        await self.scheduler.send_alarms(self.context(), self.clock + 15)
+        self.assertEqual(len(self.notifier.sent), 1)
+
+    async def test_event_reminders_30_minutes_before_without_duplicates(self) -> None:
+        self.calendar.events = [
+            event("soon", 20, "Созвон с командой"),
+            event("later", 60, "Обед"),
+            event("allday", 0, "Отпуск", "family", all_day=True),
+        ]
+        await self.scheduler.send_event_reminders(self.context(), self.clock)
+        await self.scheduler.send_event_reminders(self.context(), self.clock + 60)
+        self.assertEqual(self.notifier.sent, [
+            (OWNER, "🔔 Через 20 мин: [Работа] «Созвон с командой», чт 03.12 09:20–10:20"),
+        ])
+        # Перенос события на другое время даёт новое напоминание.
+        self.calendar.events = [event("soon", 25, "Созвон с командой")]
+        await self.scheduler.send_event_reminders(self.context(), self.clock + 120)
+        self.assertEqual(len(self.notifier.sent), 2)
+
+    async def test_subscriptions_follow_access_rules(self) -> None:
+        self.calendar.events = [event("e1", 10, "Ужин", "family")]
+        self.store.set_reminders(OWNER, OWNER, False)
+        self.store.set_reminders(GUEST, GUEST, True)
+        await self.scheduler.send_event_reminders(self.context(), self.clock)
+        self.assertEqual(self.notifier.sent, [], "владелец выключил, у гостя нет доступа")
+        self.demo = True
+        await self.scheduler.send_event_reminders(self.context(), self.clock + 60)
+        self.assertEqual([chat for chat, _ in self.notifier.sent], [GUEST])
+
+    async def test_set_event_reminders_tool_and_delete_user(self) -> None:
+        data, report = await self.call("set_event_reminders", {"enabled": False})
+        self.assertTrue(data["ok"])
+        self.assertEqual(report, "Напоминания о событиях выключены.")
+        self.assertEqual(self.store.reminder_settings(), {OWNER: (OWNER, False)})
+        await self.call("set_alarm", {"in_minutes": 5})
+        self.repository.delete_user(OWNER)
+        self.assertEqual(self.store.reminder_settings(), {})
+        self.assertEqual(self.store.list_alarms(OWNER), [])
+
+    async def test_tick_skips_without_notifier(self) -> None:
+        await self.call("set_alarm", {"in_minutes": 1})
+        self.clock = (NOW + timedelta(minutes=2)).timestamp()
+        scheduler = Scheduler(self.store, lambda: None, clock=lambda: self.clock)
+        await scheduler.tick()
+        await self.scheduler.tick()
+        self.assertEqual(len(self.notifier.sent), 1)

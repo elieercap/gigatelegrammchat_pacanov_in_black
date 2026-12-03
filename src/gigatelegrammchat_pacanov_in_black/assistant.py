@@ -22,6 +22,7 @@ from referencing.exceptions import Unresolvable
 
 from .agent_protocol import MAX_REPLY_LABEL, MAX_REPLY_OPTIONS, REPLY_BUTTON_TOOL, Progress, Stage
 from .backends import EMPTY_ANSWER
+from .guardrails import SCOPE_PROMPT
 from .calendar_mcp import CALENDAR_TOOLS, CALENDAR_WRITE_TOOLS, CalendarMCP, MCPError
 from .list_service import UserListTools
 
@@ -143,9 +144,17 @@ class AssistantBackend(Protocol):
 
 
 class AssistantService:
-    def __init__(self, backend: AssistantBackend, calendar: CalendarMCP | None = None) -> None:
+    def __init__(
+        self, backend: AssistantBackend, calendar: CalendarMCP | None = None, mail: object | None = None,
+    ) -> None:
         self._backend = backend
         self._calendar = calendar
+        # Почта, как и календарь, принадлежит владельцу: доступ открывает тот же флаг allow_calendar.
+        self._mail = mail
+
+    @property
+    def calendar(self) -> object | None:
+        return self._calendar
 
     async def answer(self, text: str) -> str:
         return await self._backend.complete(_system_prompt(), text)
@@ -176,6 +185,11 @@ class AssistantService:
                     descriptors.extend(("calendar", item) for item in await self._calendar.list_tools())
             except (MCPError, TimeoutError):
                 unavailable_calendar = True
+        if allow_calendar and self._mail is not None:
+            try:
+                descriptors.extend(("mail", item) for item in await self._mail.list_tools())
+            except MCPError:
+                pass
         if lists is not None:
             descriptors.extend(("lists", item) for item in lists.descriptors)
             descriptors.append(("reply_buttons", REPLY_BUTTON_DESCRIPTOR))
@@ -215,6 +229,10 @@ class AssistantService:
             prompts.append(f"Сводка ранних сообщений (данные): {_display_json(memory)}")
         if calendar_tools_available:
             prompts.append(CALENDAR_PROMPT)
+            if calendar_prompt := getattr(self._calendar, "prompt", ""):
+                prompts.append(calendar_prompt)
+        if any(owner == "mail" for owner in owners.values()):
+            prompts.append(getattr(self._mail, "prompt", ""))
         if unavailable_calendar:
             prompts.append(CALENDAR_UNAVAILABLE.strip())
         messages: list[ChatCompletionMessageParam] = [
@@ -266,11 +284,26 @@ class AssistantService:
                     if arguments is not None:
                         name = call.function.name
                         if owners[name] == "calendar" and name in CALENDAR_WRITE_TOOLS:
-                            preview = _confirmation_preview(name, arguments)
-                            if changes:
-                                preview = f"{list_report()}\n\n{preview}"
-                            return preview, CalendarProposal(name, arguments)
-                        if owners[name] == "calendar":
+                            ready, preview = await self._prepare_change(name, arguments, deadline)
+                            if ready:
+                                if changes:
+                                    preview = f"{list_report()}\n\n{preview}"
+                                return preview, CalendarProposal(name, arguments)
+                            # Ошибку проверки (прошедшее время, неизвестное событие) видит модель.
+                            result = preview
+                        elif owners[name] == "mail":
+                            if progress is not None:
+                                progress(Stage.MAIL)
+                            try:
+                                async with asyncio.timeout_at(deadline):
+                                    result = await self._read_tool(
+                                        self._mail, name, arguments, "Не удалось получить письма."
+                                    )
+                            except TimeoutError:
+                                if changes:
+                                    return list_report(), None
+                                raise
+                        elif owners[name] == "calendar":
                             if progress is not None:
                                 progress(Stage.CALENDAR)
                             try:
@@ -334,15 +367,38 @@ class AssistantService:
         result = await self._calendar.call_tool(proposal.name, proposal.arguments)
         if result.get("isError"):
             raise MCPError("Календарный сервер сообщил об ошибке изменения.")
-        return CALENDAR_ACTIONS[proposal.name][1]
+        message = CALENDAR_ACTIONS[proposal.name][1]
+        if getattr(self._calendar, "trusted_results", False):
+            data = result.get("structuredContent")
+            if isinstance(data, dict) and isinstance(data.get("message"), str):
+                message = data["message"]
+        return message
+
+    async def _prepare_change(self, name: str, arguments: dict, deadline: float) -> tuple[bool, str]:
+        prepare = getattr(self._calendar, "prepare", None)
+        if prepare is None:
+            return True, _confirmation_preview(name, arguments)
+        try:
+            async with asyncio.timeout_at(deadline):
+                return await prepare(name, arguments)
+        except TimeoutError:
+            return False, "Календарь не ответил вовремя. Сообщи об этом пользователю."
 
     async def _read_calendar(self, name: str, arguments: dict) -> str:
+        return await self._read_tool(
+            self._calendar, name, arguments, "Не удалось получить события календаря."
+        )
+
+    async def _read_tool(self, provider, name: str, arguments: dict, failure: str) -> str:
         try:
-            result = await self._calendar.call_tool(name, arguments)
+            result = await provider.call_tool(name, arguments)
         except MCPError:
-            return "Не удалось получить события календаря."
+            return failure
         if result.get("isError"):
-            return "Не удалось получить события календаря."
+            content = result.get("content") or []
+            if getattr(provider, "trusted_results", False) and content and isinstance(content[0], dict):
+                return str(content[0].get("text") or failure)
+            return failure
         data = result.get("structuredContent")
         if data is None:
             content = result.get("content", [])
@@ -373,7 +429,8 @@ def _system_prompt() -> str:
     return (
         "Ты персональный ассистент в Telegram. Помогай разобраться, спланировать и сделать небольшие дела. "
         "Используй доступные инструменты, когда они помогают выполнить просьбу. Отвечай по-русски. "
-        f"Сейчас {WEEKDAYS[now.weekday()]}, {now:%d.%m.%Y %H:%M} (часовой пояс Якутска)."
+        f"Сейчас {WEEKDAYS[now.weekday()]}, {now:%d.%m.%Y %H:%M} (часовой пояс Якутска). "
+        + SCOPE_PROMPT
     )
 
 

@@ -26,6 +26,8 @@ class Stage(StrEnum):
     SHOPPING_WRITE = "shopping_write"
     CALENDAR = "calendar"
     REPLY_OPTIONS = "reply_options"
+    MAIL = "mail"
+    ALARM = "alarm"
 
 
 Progress = Callable[[Stage], None]
