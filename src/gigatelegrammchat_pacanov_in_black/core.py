@@ -24,6 +24,8 @@ from .assistant_router import ASSISTANT_PATH, create_assistant_router
 from .backends import BackendConfig, LLMBackend
 from .calendar_mcp import CalendarMCP
 from .conversation import ConversationService
+from .google_calendar import GoogleCalendarTools
+from .mail_imap import ImapMailTools
 from .repository import SQLiteRepository
 from .site import create_router
 from .site.journal import Journal
@@ -107,7 +109,9 @@ class CoreRuntime:
         calendar_url = values.get("CALENDAR_MCP_URL", "")
         if calendar_url:
             try:
-                configured_owner = int(values.get("CALENDAR_MCP_OWNER_ID", ""))
+                configured_owner = int(
+                    values.get("CALENDAR_MCP_OWNER_ID", "") or values.get("ASSISTANT_OWNER_ID", "")
+                )
                 if configured_owner <= 0:
                     raise ValueError
                 calendar = CalendarMCP(
@@ -116,16 +120,48 @@ class CoreRuntime:
                 owner_id = configured_owner
             except ValueError:
                 logger.warning("Календарь выключен. Проверьте CALENDAR_MCP_URL и CALENDAR_MCP_OWNER_ID.")
+        calendar, mail, owner_id, demo_access = self.configure_personal_tools(values, calendar, owner_id)
         try:
             admin_ids = parse_telegram_admin_ids(values.get(TELEGRAM_ADMIN_IDS, ""))
         except ValueError:
             admin_ids = frozenset()
             logger.warning("Проверьте TELEGRAM_ADMIN_IDS. Администрирование в Telegram выключено.")
-        assistant = AssistantService(LLMBackend(config, http_client=self.model_client), calendar)
+        assistant = AssistantService(LLMBackend(config, http_client=self.model_client), calendar, mail)
         self.conversation = ConversationService(
-            assistant, self.repository, owner_id, admin_ids=admin_ids, user_locks=self.user_locks
+            assistant, self.repository, owner_id, admin_ids=admin_ids, user_locks=self.user_locks,
+            demo_access=demo_access,
         )
         logger.info("Провайдер модели настроен (%s).", config.provider)
+
+    def configure_personal_tools(
+        self, values: dict[str, str], calendar: object | None, owner_id: int | None
+    ) -> tuple[object | None, ImapMailTools | None, int | None, bool]:
+        """Google-календари, почта IMAP и правило доступа к ним."""
+        demo_access = values.get("ASSISTANT_DEMO_ACCESS", "").strip().lower() in {"1", "true", "yes", "on"}
+        owner_text = values.get("ASSISTANT_OWNER_ID", "").strip()
+        if owner_id is None and owner_text:
+            if owner_text.isdigit() and int(owner_text) > 0:
+                owner_id = int(owner_text)
+            else:
+                logger.warning("ASSISTANT_OWNER_ID должен быть числовым Telegram ID.")
+        if calendar is None and values.get("GOOGLE_SERVICE_ACCOUNT_JSON", ""):
+            try:
+                calendar = GoogleCalendarTools.from_settings(values, self.model_client)
+                logger.info("Google-календари подключены: %s.", ", ".join(calendar.calendars))
+            except ValueError as exc:
+                logger.warning("Google-календари выключены. %s", exc)
+        mail = None
+        if any(values.get(name, "") for name in ("MAIL_IMAP_HOST", "MAIL_IMAP_USER", "MAIL_IMAP_PASSWORD")):
+            try:
+                mail = ImapMailTools.from_settings(values)
+                logger.info("Почта IMAP подключена (%s).", mail.host)
+            except ValueError as exc:
+                logger.warning("Почта выключена. %s", exc)
+        if (calendar is not None or mail is not None) and owner_id is None and not demo_access:
+            logger.warning(
+                "Календари и почта никому не доступны: задайте ASSISTANT_OWNER_ID или ASSISTANT_DEMO_ACCESS=true."
+            )
+        return calendar, mail, owner_id, demo_access
 
     async def database_status(self) -> dict:
         try:

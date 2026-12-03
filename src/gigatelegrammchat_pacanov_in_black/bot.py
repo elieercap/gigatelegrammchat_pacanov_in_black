@@ -35,6 +35,16 @@ _STAGE_LABELS = {
     Stage.SHOPPING_WRITE: "Обновляю список покупок",
     Stage.CALENDAR: "Проверяю календарь",
     Stage.REPLY_OPTIONS: "Готовлю варианты ответа",
+    Stage.MAIL: "Проверяю почту",
+}
+# Быстрые команды из ТЗ отправляют ассистенту готовый запрос.
+_QUICK_REQUESTS = {
+    "today": (
+        "Что у меня сегодня? Покажи события из рабочего и семейного календарей по времени "
+        "и невыполненные дела."
+    ),
+    "week": "Какие у меня события на ближайшую неделю в рабочем и семейном календарях?",
+    "mail": "Какие у меня непрочитанные письма? Кратко: от кого и о чём, отдельно отметь важное.",
 }
 _LIST_LABELS = {"todo": "Список задач", "shopping": "Список покупок"}
 _IMAGE_MIME_TYPES = {"image/jpeg", "image/png", "image/webp"}
@@ -367,6 +377,15 @@ async def cmd_list(m: Message, command: CommandObject, assistant: CoreClient) ->
     await show_list(m, assistant, kind)
 
 
+@dp.message(Command(*_QUICK_REQUESTS))
+async def cmd_quick_request(m: Message, command: CommandObject, assistant: CoreClient) -> None:
+    if m.chat.type != ChatType.PRIVATE or m.from_user is None:
+        await m.answer("Эта команда доступна в личном чате с ботом.")
+        return
+    async with temporary_progress(m, "Обрабатываю запрос") as progress:
+        await reply(m, _QUICK_REQUESTS[command.command], assistant, progress)
+
+
 @dp.callback_query(TodoAction.filter())
 @dp.callback_query(ShoppingAction.filter())
 async def on_list_action(query: CallbackQuery, callback_data: TodoAction, assistant: CoreClient) -> None:
@@ -402,6 +421,8 @@ async def cmd_help(m: Message) -> None:
         "/version — версия бота.\n/myid — показать твой Telegram ID."
     )
     if m.chat.type == ChatType.PRIVATE:
+        text += "\n/today — события и дела на сегодня.\n/week — события на неделю."
+        text += "\n/mail — непрочитанные письма."
         text += "\n/todo — список задач.\n/todo add <название> — добавить задачу."
         text += "\n/shopping — покупки.\n/shopping add <название> — добавить покупку."
         text += "\nК фото можно добавить подпись, например «Добавь это в список покупок»."
@@ -587,6 +608,9 @@ async def run_bot() -> None:
                 await bot.set_my_commands(
                     [BotCommand(command="start", description="Начать"),
                      BotCommand(command="help", description="Помощь"),
+                     BotCommand(command="today", description="План на сегодня"),
+                     BotCommand(command="week", description="События на неделю"),
+                     BotCommand(command="mail", description="Непрочитанные письма"),
                      BotCommand(command="version", description="Версия бота"),
                      BotCommand(command="todo", description="Список задач"),
                      BotCommand(command="shopping", description="Список покупок"),

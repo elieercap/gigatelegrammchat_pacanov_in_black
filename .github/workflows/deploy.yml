@@ -197,6 +197,15 @@ jobs:
           CALENDAR_MCP_OWNER_ID: ${{ vars.CALENDAR_MCP_OWNER_ID }}
           CALENDAR_MCP_TOKEN: ${{ secrets.CALENDAR_MCP_TOKEN }}
           TELEGRAM_ADMIN_IDS: ${{ vars.TELEGRAM_ADMIN_IDS }}
+          ASSISTANT_OWNER_ID: ${{ vars.ASSISTANT_OWNER_ID }}
+          ASSISTANT_DEMO_ACCESS: ${{ vars.ASSISTANT_DEMO_ACCESS }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_CALENDAR_WORK_ID: ${{ vars.GOOGLE_CALENDAR_WORK_ID }}
+          GOOGLE_CALENDAR_FAMILY_ID: ${{ vars.GOOGLE_CALENDAR_FAMILY_ID }}
+          MAIL_IMAP_HOST: ${{ vars.MAIL_IMAP_HOST }}
+          MAIL_IMAP_PORT: ${{ vars.MAIL_IMAP_PORT }}
+          MAIL_IMAP_USER: ${{ vars.MAIL_IMAP_USER }}
+          MAIL_IMAP_PASSWORD: ${{ secrets.MAIL_IMAP_PASSWORD }}
         run: |
           for name in DEPLOY_SSH_KEY DEPLOY_HOST DEPLOY_KNOWN_HOSTS DEPLOY_USER; do
             if [[ -z "${!name}" ]]; then
@@ -231,7 +240,11 @@ jobs:
           key, models = providers[provider]
           values = {"LLM_PROVIDER": provider}
           for name in ("BOT_TOKEN", key, *models, "CALENDAR_MCP_URL",
-                       "CALENDAR_MCP_OWNER_ID", "CALENDAR_MCP_TOKEN", "TELEGRAM_ADMIN_IDS"):
+                       "CALENDAR_MCP_OWNER_ID", "CALENDAR_MCP_TOKEN", "TELEGRAM_ADMIN_IDS",
+                       "ASSISTANT_OWNER_ID", "ASSISTANT_DEMO_ACCESS",
+                       "GOOGLE_SERVICE_ACCOUNT_JSON", "GOOGLE_CALENDAR_WORK_ID",
+                       "GOOGLE_CALENDAR_FAMILY_ID", "MAIL_IMAP_HOST", "MAIL_IMAP_PORT",
+                       "MAIL_IMAP_USER", "MAIL_IMAP_PASSWORD"):
               value = os.environ[name]
               if any(ord(char) < 32 for char in value):
                   sys.exit(f"::error::{name} должен содержать одну строку без управляющих символов.")

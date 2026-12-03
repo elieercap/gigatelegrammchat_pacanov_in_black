@@ -41,14 +41,21 @@ class ConversationService:
         *,
         admin_ids: frozenset[int] = frozenset(),
         user_locks: tuple[asyncio.Lock, ...] | None = None,
+        demo_access: bool = False,
     ):
         self.assistant = assistant
         self.repository = repository
         self.lists = ListService(repository)
         self.owner_id = owner_id
+        # Демо-режим для жюри: календари и почта демо-аккаунта доступны всем в личном чате.
+        self.demo_access = demo_access
         self.admin_ids = admin_ids
         self.user_locks = user_locks or tuple(asyncio.Lock() for _ in range(64))
         self.confirmation_prefix = secrets.token_urlsafe(9)
+
+    def has_personal_access(self, user_id: int) -> bool:
+        """Календари и почта владельца: только владельцу или всем в демо-режиме."""
+        return self.demo_access or (self.owner_id is not None and user_id == self.owner_id)
 
     def lock_for(self, user_id: int) -> asyncio.Lock:
         return self.user_locks[user_id % len(self.user_locks)]
@@ -109,7 +116,7 @@ class ConversationService:
             except (APIError, TimeoutError, SQLiteError):
                 logger.warning("Не удалось свернуть ранний контекст личного чата.")
         history = _recent_history(context.recent)
-        allow_calendar = user_id == self.owner_id
+        allow_calendar = self.has_personal_access(user_id)
         result, proposal = await self.assistant.respond(
             text, lists=UserListTools(self.lists, user_id), allow_calendar=allow_calendar,
             history=history, memory=memory, progress=progress,
@@ -225,7 +232,7 @@ class ConversationService:
         self, action: str, confirmation_id: str, user_id: int, chat_id: int
     ) -> str:
         unavailable = "Подтверждение недоступно или уже обработано."
-        if user_id != self.owner_id or user_id != chat_id:
+        if not self.has_personal_access(user_id) or user_id != chat_id:
             return unavailable
         if not confirmation_id.startswith(self.confirmation_prefix):
             return unavailable

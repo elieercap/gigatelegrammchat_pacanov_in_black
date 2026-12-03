@@ -1,0 +1,185 @@
+"""Календари Google и почта IMAP внутри цикла агента и шлюза подтверждений."""
+
+import base64
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, patch
+
+import httpx
+from openai.types.chat import ChatCompletionMessage
+
+from gigatelegrammchat_pacanov_in_black.agent_protocol import Stage
+from gigatelegrammchat_pacanov_in_black.assistant import AssistantService
+from gigatelegrammchat_pacanov_in_black.conversation import ConversationService
+from gigatelegrammchat_pacanov_in_black.core import CoreRuntime
+from gigatelegrammchat_pacanov_in_black.google_calendar import GoogleCalendarTools
+from gigatelegrammchat_pacanov_in_black.mail_imap import ImapMailTools
+from test_google_calendar import ACCOUNT, FAMILY_ID, NOW, WORK_ID, FakeGoogle, timed
+from test_mail_imap import SECRET_TAIL, FakeIMAP
+
+OWNER = 101
+GUEST = 202
+
+
+def tool_call(name: str, args: dict) -> ChatCompletionMessage:
+    return ChatCompletionMessage.model_validate({
+        "role": "assistant",
+        "tool_calls": [{
+            "type": "function", "id": name, "function": {
+                "name": name, "arguments": json.dumps(args, ensure_ascii=False),
+            },
+        }],
+    })
+
+
+def final(text: str) -> ChatCompletionMessage:
+    return ChatCompletionMessage(role="assistant", content=text)
+
+
+class PersonalToolsAgentTests(IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        self.runtime = CoreRuntime(directory / ".env", directory / "test.sqlite3")
+        self.runtime.repository.initialize()
+        FakeIMAP.instances.clear()
+        FakeIMAP.login_error = False
+        self.enterContext(patch("imaplib.IMAP4_SSL", FakeIMAP))
+        self.google = FakeGoogle()
+        self.google.events[WORK_ID] = [
+            timed("w1", "Созвон", "2026-12-03T10:00:00+09:00", "2026-12-03T11:00:00+09:00"),
+        ]
+        self.google.events[FAMILY_ID] = [
+            timed("f1", "Ужин", "2026-12-03T18:30:00+09:00", "2026-12-03T20:00:00+09:00"),
+        ]
+        calendar = GoogleCalendarTools(
+            ACCOUNT, {"work": WORK_ID, "family": FAMILY_ID}, self.google, now=lambda: NOW
+        )
+        mail = ImapMailTools("imap.yandex.ru", "demo@yandex.ru", "app-password")
+        self.backend = SimpleNamespace(chat=AsyncMock(), complete=AsyncMock(return_value="Без инструментов."))
+        self.assistant = AssistantService(self.backend, calendar, mail)
+        self.stages: list[Stage] = []
+
+    def conversation(self, *, demo_access: bool = False) -> ConversationService:
+        return ConversationService(
+            self.assistant, self.runtime.repository, OWNER, demo_access=demo_access
+        )
+
+    def offered_tools(self, call_index: int = 0) -> set[str]:
+        tools = self.backend.chat.await_args_list[call_index].args[1] or []
+        return {tool["function"]["name"] for tool in tools}
+
+    async def test_mail_summary_uses_only_metadata(self) -> None:
+        seen = {}
+
+        async def chat(messages, tools=None):
+            if len(messages) == 2:
+                return tool_call("get_unread_emails", {"limit": 2})
+            seen["tool"] = messages[-1]["content"]
+            seen["system"] = messages[0]["content"]
+            return final("У тебя 3 непрочитанных письма.")
+
+        self.backend.chat.side_effect = chat
+        reply = await self.conversation().answer(
+            "Есть новые письма?", OWNER, OWNER, progress=self.stages.append
+        )
+        self.assertEqual(reply, {"result": "У тебя 3 непрочитанных письма."})
+        self.assertIn(Stage.MAIL, self.stages)
+        self.assertIn("get_unread_emails", self.offered_tools())
+        self.assertIn("Иван Петров", seen["tool"])
+        self.assertNotIn(SECRET_TAIL, seen["tool"])
+        self.assertIn("полного текста нет", seen["system"])
+        self.assertTrue(FakeIMAP.instances[0].readonly)
+
+    async def test_calendar_read_is_merged_and_labelled_for_model(self) -> None:
+        seen = {}
+
+        async def chat(messages, tools=None):
+            if len(messages) == 2:
+                return tool_call("get_calendar_events", {"date": "today", "calendars": ["work", "family"]})
+            seen["tool"] = json.loads(messages[-1]["content"])
+            return final("Сегодня два события.")
+
+        self.backend.chat.side_effect = chat
+        await self.conversation().answer("Какие у меня сегодня планы?", OWNER, OWNER, progress=self.stages.append)
+        self.assertIn(Stage.CALENDAR, self.stages)
+        self.assertEqual(
+            [(event["calendar"], event["title"]) for event in seen["tool"]["events"]],
+            [("[Работа]", "Созвон"), ("[Семья]", "Ужин")],
+        )
+
+    async def test_calendar_change_shows_readable_preview_and_executes_after_confirmation(self) -> None:
+        self.backend.chat.side_effect = [tool_call("create_calendar_event", {
+            "calendar": "family", "title": "Врач", "date": "2026-12-04", "start_time": "15:00",
+        })]
+        conversation = self.conversation()
+        reply = await conversation.answer(
+            "Запиши встречу с врачом на завтра в 15:00 в семейный", OWNER, OWNER
+        )
+        self.assertEqual(
+            reply["result"], "Создать событие в семейном календаре?\n\n«Врач»\nпт 04.12 15:00–16:00"
+        )
+        self.assertFalse([call for call in self.google.requests("POST") if "/events" in call[1]])
+        result = await conversation.resolve("confirm", reply["confirmation_id"], OWNER, OWNER)
+        self.assertEqual(result, "Событие создано: [Семья] «Врач», пт 04.12 15:00–16:00.")
+        self.assertEqual(len([call for call in self.google.requests("POST") if "/events" in call[1]]), 1)
+
+    async def test_invalid_change_goes_back_to_model_without_confirmation(self) -> None:
+        seen = {}
+
+        async def chat(messages, tools=None):
+            if len(messages) == 2:
+                return tool_call("create_calendar_event", {
+                    "calendar": "work", "title": "Планёрка", "date": "2025-12-04", "start_time": "09:00",
+                })
+            seen["tool"] = messages[-1]["content"]
+            return final("Уточни, пожалуйста, дату.")
+
+        self.backend.chat.side_effect = chat
+        reply = await self.conversation().answer("Запиши планёрку на 4 декабря в 9", OWNER, OWNER)
+        self.assertEqual(reply, {"result": "Уточни, пожалуйста, дату."})
+        self.assertIn("уже прошло", seen["tool"])
+
+    async def test_guest_has_no_personal_tools_unless_demo_access(self) -> None:
+        self.backend.chat.return_value = final("Ответ.")
+        await self.conversation().answer("Есть новые письма?", GUEST, GUEST)
+        self.assertFalse(self.offered_tools() & {"get_unread_emails", "get_calendar_events"})
+
+        await self.conversation(demo_access=True).answer("Есть новые письма?", GUEST, GUEST)
+        self.assertTrue({"get_unread_emails", "get_calendar_events"} <= self.offered_tools(1))
+
+    async def test_demo_confirmation_belongs_to_requesting_user(self) -> None:
+        self.backend.chat.side_effect = [tool_call("cancel_calendar_event", {"event_id": "work:w1"})]
+        conversation = self.conversation(demo_access=True)
+        reply = await conversation.answer("Отмени созвон", GUEST, GUEST)
+        self.assertEqual(reply["result"], "Отменить событие [Работа] «Созвон»?\n\nчт 03.12 10:00–11:00")
+        unavailable = "Подтверждение недоступно или уже обработано."
+        self.assertEqual(await conversation.resolve("confirm", reply["confirmation_id"], OWNER, OWNER), unavailable)
+        self.assertFalse(self.google.requests("DELETE"))
+        result = await conversation.resolve("confirm", reply["confirmation_id"], GUEST, GUEST)
+        self.assertEqual(result, "Событие отменено: [Работа] «Созвон», чт 03.12 10:00–11:00.")
+        self.assertEqual(len(self.google.requests("DELETE")), 1)
+
+    async def test_core_settings_enable_calendar_mail_and_demo_access(self) -> None:
+        values = {
+            "LLM_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "test-key",
+            "ASSISTANT_DEMO_ACCESS": "true",
+            "GOOGLE_SERVICE_ACCOUNT_JSON": base64.b64encode(json.dumps(ACCOUNT).encode()).decode(),
+            "GOOGLE_CALENDAR_WORK_ID": WORK_ID, "GOOGLE_CALENDAR_FAMILY_ID": FAMILY_ID,
+            "MAIL_IMAP_HOST": "imap.yandex.ru", "MAIL_IMAP_USER": "demo@yandex.ru",
+            "MAIL_IMAP_PASSWORD": "app-password",
+        }
+        self.runtime.model_client = await self.enterAsyncContext(httpx.AsyncClient())
+        self.runtime.configure_assistant(values)
+        conversation = self.runtime.conversation
+        self.assertTrue(conversation.demo_access)
+        self.assertTrue(conversation.has_personal_access(GUEST))
+        self.assertIsInstance(conversation.assistant._calendar, GoogleCalendarTools)
+        self.assertIsInstance(conversation.assistant._mail, ImapMailTools)
+
+        with self.assertLogs("gigatelegrammchat_pacanov_in_black.core", level="WARNING") as logs:
+            self.runtime.configure_assistant({**values, "ASSISTANT_DEMO_ACCESS": "", "MAIL_IMAP_PASSWORD": ""})
+        self.assertIsNone(self.runtime.conversation.assistant._mail)
+        self.assertTrue(any("никому не доступны" in line for line in logs.output))
