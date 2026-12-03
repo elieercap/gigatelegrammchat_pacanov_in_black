@@ -22,6 +22,7 @@ from referencing.exceptions import Unresolvable
 
 from .agent_protocol import MAX_REPLY_LABEL, MAX_REPLY_OPTIONS, REPLY_BUTTON_TOOL, Progress, Stage
 from .backends import EMPTY_ANSWER
+from .guardrails import SCOPE_PROMPT
 from .calendar_mcp import CALENDAR_TOOLS, CALENDAR_WRITE_TOOLS, CalendarMCP, MCPError
 from .list_service import UserListTools
 
@@ -428,7 +429,8 @@ def _system_prompt() -> str:
     return (
         "Ты персональный ассистент в Telegram. Помогай разобраться, спланировать и сделать небольшие дела. "
         "Используй доступные инструменты, когда они помогают выполнить просьбу. Отвечай по-русски. "
-        f"Сейчас {WEEKDAYS[now.weekday()]}, {now:%d.%m.%Y %H:%M} (часовой пояс Якутска)."
+        f"Сейчас {WEEKDAYS[now.weekday()]}, {now:%d.%m.%Y %H:%M} (часовой пояс Якутска). "
+        + SCOPE_PROMPT
     )
 
 

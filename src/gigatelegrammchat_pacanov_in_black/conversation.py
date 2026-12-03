@@ -12,6 +12,7 @@ from openai import APIError
 from openai.types.chat import ChatCompletionMessageParam
 
 from .alarms import AlarmStore, UserAlarmTools, UserToolset
+from .guardrails import check_answer, check_request, refuse
 from .agent_protocol import REPLY_BUTTON_TOOL, ListKind, ListOperation, Progress, Stage
 from .assistant import AssistantService, CalendarProposal, ReplyButtons
 from .calendar_mcp import MCPError
@@ -76,8 +77,11 @@ class ConversationService:
     async def answer(
         self, text: str, user_id: int | None, chat_id: int | None, *, progress: Progress | None = None
     ) -> dict[str, object]:
+        # Запросы вне задач ассистента отклоняются до вызова модели (см. guardrails.py).
+        if (category := check_request(text)) is not None:
+            return {"result": refuse(category)}
         if user_id is None or chat_id != user_id:
-            return {"result": await self.assistant.answer(text)}
+            return {"result": check_answer(await self.assistant.answer(text))}
         async with self.lock_for(user_id):
             return await self._answer_private(text, user_id, progress)
 
@@ -100,6 +104,8 @@ class ConversationService:
                 ensure_ascii=False,
             )
             if caption:
+                if (category := check_request(caption)) is not None:
+                    return {"result": refuse(category)}
                 return await self._answer_private(text, user_id, progress)
             result = f"Текст с фото:\n{recognized}"
             await self._save_exchange(user_id, text, result)
@@ -134,6 +140,11 @@ class ConversationService:
             text, lists=self.user_tools(user_id), allow_calendar=allow_calendar,
             history=history, memory=memory, progress=progress,
         )
+        if not isinstance(proposal, CalendarProposal):
+            # Текст подтверждения календаря формирует код, остальное — модель: проверяем на код.
+            checked = check_answer(result)
+            if checked != result:
+                result, proposal = checked, None
         response: dict[str, object] = {"result": result}
         if isinstance(proposal, CalendarProposal) and allow_calendar:
             confirmation_id = self.confirmation_prefix + secrets.token_urlsafe(18)
