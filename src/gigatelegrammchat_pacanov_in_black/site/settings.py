@@ -6,6 +6,8 @@ import shutil
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from aiogram import Bot
+from aiogram.exceptions import TelegramAPIError, TelegramNotFound, TelegramUnauthorizedError
 from aiogram.utils.token import TokenValidationError, validate_token
 from dotenv import dotenv_values, set_key
 
@@ -76,6 +78,20 @@ def validate_updates(updates: dict[str, str]) -> dict[str, str]:
         if value or name not in SECRETS:
             changes[name] = value
     return changes
+
+
+async def check_telegram_token(token: str) -> None:
+    if len(token) > 512 or not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
+        raise SettingsError("Проверьте формат токена Telegram.")
+    try:
+        async with Bot(token).context() as bot:
+            webhook = await bot.get_webhook_info(request_timeout=5)
+    except (TelegramNotFound, TelegramUnauthorizedError):
+        raise SettingsError("Telegram не принял токен. Проверьте его в BotFather.") from None
+    except TelegramAPIError:
+        raise SettingsError("Не удалось проверить токен через Telegram. Повторите попытку.") from None
+    if webhook.url:
+        raise SettingsError("У этого бота настроен webhook. Для опроса Telegram выберите бота без webhook.")
 
 
 def apply_settings(

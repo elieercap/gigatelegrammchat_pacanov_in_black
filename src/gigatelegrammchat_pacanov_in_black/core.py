@@ -44,6 +44,7 @@ from .site.settings import (
     SettingsError,
     apply_settings,
     bot_environment,
+    check_telegram_token,
     parse_telegram_admin_ids,
     read_settings,
     validate_settings,
@@ -275,15 +276,17 @@ class CoreRuntime:
 
     async def save_settings(self, updates: dict[str, str]) -> dict:
         async with self.settings_lock:
-            token_changed = self.telegram_enabled and bool(updates.get("BOT_TOKEN", "").strip())
             if not self.telegram_enabled and "BOT_TOKEN" in updates:
                 raise SettingsError("Telegram отключён для этого сервера.")
+            token = updates.get("BOT_TOKEN", "").strip()
+            if token:
+                await check_telegram_token(token)
             values = await asyncio.to_thread(
-                apply_settings, self.env_path, updates, require_telegram=token_changed
+                apply_settings, self.env_path, updates, require_telegram=bool(token)
             )
             self.configure_assistant(values)
             await self.record_admin_event("settings_updated", provider=selected_provider(values))
-            if token_changed:
+            if token:
                 await self.start_bot(values)
             return self.status_data(values)
 
@@ -291,6 +294,9 @@ class CoreRuntime:
         if not self.telegram_enabled:
             raise SettingsError("Telegram отключён для этого сервера.")
         async with self.settings_lock:
+            token = updates.get("BOT_TOKEN", "").strip()
+            if token:
+                await check_telegram_token(token)
             values = await asyncio.to_thread(apply_settings, self.env_path, updates)
             self.configure_assistant(values)
             logger.info("Настройки обновлены. Перезапуск бота." if updates else "Перезапуск бота.")
