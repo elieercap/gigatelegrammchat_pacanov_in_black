@@ -15,6 +15,7 @@ from openai.types.chat import (
 GIGACHAT_BASE_URL = "https://contest.ctai.dev/v1"
 GIGACHAT_ASR_MODEL = "GigaChat/GigaASR"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+OPENROUTER_ASR_MODEL = "qwen/qwen3-asr-1.7b"
 EMPTY_ANSWER = "(пустой ответ модели)"
 
 
@@ -54,7 +55,7 @@ class BackendConfig:
                 api_key=require_env("OPENROUTER_API_KEY", source),
                 chat_model=source.get("OPENROUTER_MODEL") or "google/gemini-2.5-flash-lite",
                 transcription_model=(
-                    source.get("OPENROUTER_TRANSCRIPTION_MODEL") or "openai/gpt-transcribe"
+                    source.get("OPENROUTER_TRANSCRIPTION_MODEL") or OPENROUTER_ASR_MODEL
                 ),
             )
         if provider == "gigachat":
