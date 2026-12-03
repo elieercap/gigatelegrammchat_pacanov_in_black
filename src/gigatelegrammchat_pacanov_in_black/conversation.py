@@ -5,15 +5,16 @@ import json
 import logging
 import secrets
 from dataclasses import asdict
+from datetime import datetime
 from sqlite3 import Error as SQLiteError
 from time import time
 
 from openai import APIError
 from openai.types.chat import ChatCompletionMessageParam
 
-from .alarms import AlarmStore, UserAlarmTools, UserToolset
+from .alarms import POSTPONE_NAME, TZ, WEEKDAYS_SHORT, AlarmStore, UserAlarmTools, UserToolset
 from .guardrails import check_answer, check_request, refuse
-from .agent_protocol import REPLY_BUTTON_TOOL, ListKind, ListOperation, Progress, Stage
+from .agent_protocol import REPLY_BUTTON_TOOL, SNOOZE_MINUTES, ListKind, ListOperation, Progress, Stage
 from .assistant import AssistantService, CalendarProposal, ReplyButtons
 from .calendar_mcp import MCPError
 from .repository import SQLiteRepository
@@ -298,6 +299,96 @@ class ConversationService:
             except SQLiteError:
                 logger.warning("Не удалось сохранить результат изменения календаря в историю.")
             return result
+
+    # Кнопки в сообщениях планировщика и утренняя сводка ------------------------------
+
+    async def snooze_alarm(self, user_id: int, chat_id: int, alarm_id: int) -> str:
+        if user_id != chat_id or self.alarms is None:
+            raise TelegramAccessDenied("Будильники доступны в личном чате с ботом.")
+        fire_at = time() + SNOOZE_MINUTES * 60
+        alarm = await asyncio.to_thread(self.alarms.snooze, user_id, alarm_id, fire_at)
+        if alarm is None:
+            return "Этот будильник уже отложен или удалён."
+        return f"😴 Отложил «{alarm.text}»: напомню в {datetime.fromtimestamp(fire_at, TZ):%H:%M}."
+
+    async def postpone_event(self, token: str, user_id: int, chat_id: int) -> dict[str, object]:
+        """Кнопка «Перенести» из напоминания: показывает «Было / Станет» и ждёт подтверждения."""
+        unavailable = {"result": "Кнопка больше недоступна. Попроси перенести событие сообщением."}
+        prepare = getattr(self.assistant.calendar, "prepare", None)
+        if user_id != chat_id or not self.has_personal_access(user_id) or prepare is None:
+            return unavailable
+        async with self.lock_for(user_id):
+            pending = await asyncio.to_thread(self.repository.take_confirmation, token, user_id, chat_id, time())
+            if pending is None or pending[0] != POSTPONE_NAME:
+                return unavailable
+            name, arguments = "reschedule_calendar_event", pending[1]
+            try:
+                async with asyncio.timeout(20):
+                    ok, text = await prepare(name, arguments)
+            except (MCPError, TimeoutError):
+                return {"result": "Календарь сейчас недоступен. Попробуй позже."}
+            if not ok:
+                return {"result": text}
+            confirmation_id = self.confirmation_prefix + secrets.token_urlsafe(18)
+            now = time()
+            await asyncio.to_thread(
+                self.repository.store_confirmation,
+                confirmation_id, user_id, user_id, name, arguments, now + CONFIRMATION_TTL, now,
+            )
+        return {"result": text, "confirmation_id": confirmation_id}
+
+    async def morning_digest(self, user_id: int, now: datetime | None = None) -> str:
+        """Сводка на день из календарей, дел и почты. Собирается кодом, без вызова модели."""
+        now = (now or datetime.now(TZ)).astimezone(TZ)
+        today = f"{WEEKDAYS_SHORT[now.weekday()]} {now:%d.%m}"
+        lines = [f"🌅 Доброе утро! Сегодня {today}."]
+        calendar = self.assistant.calendar
+        if self.has_personal_access(user_id) and hasattr(calendar, "get_events"):
+            try:
+                async with asyncio.timeout(15):
+                    data = await calendar.get_events("today")
+            except (MCPError, TimeoutError):
+                lines += ["", "📅 Календарь сейчас недоступен."]
+            else:
+                events = data.get("events", [])
+                lines += ["", "📅 События:" if events else "📅 Событий на сегодня нет."]
+                for event in events:
+                    when = event["when"].removeprefix(today).lstrip(", ")
+                    lines.append(f"• {when} {event['calendar']} {event['title']}")
+                lines += [f"⚠️ {error}" for error in data.get("errors", [])]
+        page = await self.lists.list("todo", user_id)
+        todo = [item.title for item in page.items if not item.done]
+        lines += ["", "✅ Дела:" if todo else "✅ Невыполненных дел нет."]
+        lines += [f"• {title}" for title in todo]
+        if page.pages > 1:
+            lines.append("• … остальные в /todo")
+        if self.has_mail_access(user_id):
+            try:
+                async with asyncio.timeout(15):
+                    mail = await self.assistant.unread_overview(3)
+            except (MCPError, TimeoutError):
+                lines += ["", "✉️ Почта сейчас недоступна."]
+            else:
+                if mail is not None:
+                    total = mail.get("unread_total") or 0
+                    lines += ["", f"✉️ Непрочитанных писем: {total}" if total else "✉️ Непрочитанных писем нет."]
+                    lines += [f"• {item['subject']} — {item['from']}" for item in mail.get("emails", [])[:3]]
+        lines += ["", "Хорошего дня!"]
+        return "\n".join(lines)
+
+    async def digest(self, user_id: int, chat_id: int, enabled: bool | None = None) -> dict[str, object]:
+        """Показать сводку сейчас или включить/выключить её отправку по утрам."""
+        if user_id != chat_id or self.alarms is None:
+            raise TelegramAccessDenied("Утренняя сводка доступна в личном чате с ботом.")
+        if enabled is not None:
+            await asyncio.to_thread(self.alarms.set_digest, user_id, chat_id, enabled)
+            result = "Буду присылать сводку каждое утро в 8:00." if enabled else "Утренняя сводка выключена."
+            return {"result": result, "digest_enabled": enabled}
+        settings = await asyncio.to_thread(self.alarms.digest_settings)
+        current = settings[user_id][1] if user_id in settings else user_id == self.owner_id
+        async with self.lock_for(user_id):
+            text = await self.morning_digest(user_id)
+        return {"result": text, "digest_enabled": current}
 
     async def reset_context(self, user_id: int, chat_id: int) -> str:
         if user_id != chat_id:

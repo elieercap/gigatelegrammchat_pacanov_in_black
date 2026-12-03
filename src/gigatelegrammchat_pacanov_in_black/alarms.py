@@ -5,22 +5,26 @@
   пользователя заменён HMAC, записи удаляются вместе с пользователем.
 - ``UserAlarmTools`` — инструменты агента set_alarm, get_alarms, cancel_alarm и
   set_event_reminders с интерфейсом списков (descriptors / stage / call).
-- ``Scheduler`` — фоновая задача ядра: отправляет сработавшие будильники и
-  напоминания за 30 минут до событий через Telegram Bot API без повторов.
+- ``Scheduler`` — фоновая задача ядра: отправляет сработавшие будильники (с кнопкой
+  «Отложить»), напоминания за 30 минут до событий (с кнопками «Мой день» и
+  «Перенести») и утреннюю сводку через Telegram Bot API без повторов.
 """
 
 import asyncio
 import hmac
 import json
 import logging
-from collections.abc import Callable
+import secrets
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from time import time as unix_time
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .agent_protocol import Stage
+from .agent_protocol import (
+    POSTPONE_MINUTES, SNOOZE_MINUTES, Stage, open_day_button, postpone_callback, snooze_callback,
+)
 from .repository import SQLiteRepository
 
 TZ = ZoneInfo("Asia/Yakutsk")
@@ -31,6 +35,9 @@ MAX_ALARM_TEXT = 200
 TICK_SECONDS = 15
 REMINDER_CHECK_SECONDS = 60
 RETRY_WINDOW_SECONDS = 600
+DIGEST_HOUR = 8
+DIGEST_LAST_HOUR = 11
+POSTPONE_NAME = "postpone_event"
 logger = logging.getLogger(__name__)
 
 
@@ -91,6 +98,12 @@ class AlarmStore:
                     sent_at REAL NOT NULL,
                     PRIMARY KEY (user_id, event_key)
                 );
+                CREATE TABLE IF NOT EXISTS digest_subscriptions (
+                    user_id TEXT NOT NULL PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    payload BLOB NOT NULL,
+                    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                    last_day TEXT
+                );
             """)
 
     # Будильники ---------------------------------------------------------------
@@ -148,6 +161,19 @@ class AlarmStore:
         with self.repository._connection() as connection:
             connection.execute("UPDATE alarms SET sent_at = NULL WHERE id = ?", (alarm_id,))
 
+    def snooze(self, user_id: int, alarm_id: int, fire_at: float) -> Alarm | None:
+        """Переставляет сработавший будильник пользователя на новое время (одно нажатие — один раз)."""
+        owner = self.repository._user_scope(user_id)
+        with self.repository._connection() as connection:
+            row = connection.execute(
+                "UPDATE alarms SET fire_at = ?, sent_at = NULL WHERE id = ? AND user_id = ? AND sent_at IS NOT NULL "
+                "RETURNING payload",
+                (fire_at, alarm_id, owner),
+            ).fetchone()
+        if row is None:
+            return None
+        return Alarm(alarm_id, fire_at, self.repository._decrypt(row[0])["text"])
+
     # Напоминания о событиях -----------------------------------------------------
 
     def set_reminders(self, user_id: int, chat_id: int, enabled: bool) -> None:
@@ -191,6 +217,59 @@ class AlarmStore:
             connection.execute(
                 "DELETE FROM sent_event_reminders WHERE user_id = ? AND event_key = ?", (owner, event_key)
             )
+
+    # Утренняя сводка -------------------------------------------------------------
+
+    def set_digest(self, user_id: int, chat_id: int, enabled: bool) -> None:
+        owner = self.repository._user_scope(user_id)
+        payload = self.repository._encrypt({"user_id": user_id, "chat_id": chat_id})
+        with self.repository._connection() as connection:
+            connection.execute("INSERT OR IGNORE INTO users (id) VALUES (?)", (owner,))
+            connection.execute(
+                """INSERT INTO digest_subscriptions (user_id, payload, enabled) VALUES (?, ?, ?)
+                   ON CONFLICT(user_id) DO UPDATE SET payload = excluded.payload, enabled = excluded.enabled""",
+                (owner, payload, int(enabled)),
+            )
+
+    def digest_settings(self) -> dict[int, tuple[int, bool]]:
+        """Явные настройки сводки: user_id -> (chat_id, включена)."""
+        with self.repository._connection() as connection:
+            rows = connection.execute("SELECT payload, enabled FROM digest_subscriptions").fetchall()
+        settings = {}
+        for payload, enabled in rows:
+            data = self.repository._decrypt(payload)
+            settings[int(data["user_id"])] = (int(data["chat_id"]), bool(enabled))
+        return settings
+
+    def claim_digest(self, user_id: int, chat_id: int, day: str) -> bool:
+        """Отмечает сводку за день отправленной; False, если уже отправлена или выключена."""
+        owner = self.repository._user_scope(user_id)
+        payload = self.repository._encrypt({"user_id": user_id, "chat_id": chat_id})
+        with self.repository._connection() as connection:
+            connection.execute("INSERT OR IGNORE INTO users (id) VALUES (?)", (owner,))
+            cursor = connection.execute(
+                """INSERT INTO digest_subscriptions (user_id, payload, enabled, last_day) VALUES (?, ?, 1, ?)
+                   ON CONFLICT(user_id) DO UPDATE SET last_day = excluded.last_day
+                   WHERE digest_subscriptions.enabled = 1
+                     AND (digest_subscriptions.last_day IS NULL OR digest_subscriptions.last_day != excluded.last_day)""",
+                (owner, payload, day),
+            )
+            return cursor.rowcount == 1
+
+    def release_digest(self, user_id: int) -> None:
+        with self.repository._connection() as connection:
+            connection.execute(
+                "UPDATE digest_subscriptions SET last_day = NULL WHERE user_id = ?",
+                (self.repository._user_scope(user_id),),
+            )
+
+    # Кнопка «Перенести» в напоминании ----------------------------------------------
+
+    def store_postpone(self, user_id: int, chat_id: int, arguments: dict, expires_at: float, now: float) -> str:
+        """Сохраняет параметры переноса для кнопки; в Telegram уходит только случайный токен."""
+        token = secrets.token_urlsafe(27)
+        self.repository.store_confirmation(token, user_id, chat_id, POSTPONE_NAME, arguments, expires_at, now)
+        return token
 
     def purge(self, now: float) -> None:
         with self.repository._connection() as connection:
@@ -359,12 +438,15 @@ class TelegramNotifier:
         self._url = f"https://api.telegram.org/bot{token}/sendMessage"
         self._http = http
 
-    async def send(self, chat_id: int, text: str) -> bool | None:
+    async def send(
+        self, chat_id: int, text: str, buttons: list[list[dict]] | None = None,
+    ) -> bool | None:
         """True — отправлено, False — Telegram отказал навсегда, None — можно повторить позже."""
+        body: dict[str, object] = {"chat_id": chat_id, "text": text}
+        if buttons:
+            body["reply_markup"] = {"inline_keyboard": buttons}
         try:
-            response = await self._http.request(
-                "POST", self._url, json={"chat_id": chat_id, "text": text}, timeout=10
-            )
+            response = await self._http.request("POST", self._url, json=body, timeout=10)
         except Exception as exc:  # сетевые ошибки HTTP-клиента
             logger.warning("Не удалось отправить сообщение планировщика: %s", type(exc).__name__)
             return None
@@ -382,6 +464,8 @@ class SchedulerContext:
     calendar: Any
     owner_id: int | None
     has_access: Callable[[int], bool]
+    webapp_url: str = ""
+    digest: Callable[[int], Awaitable[str]] | None = None
 
 
 class Scheduler:
@@ -414,6 +498,7 @@ class Scheduler:
         if now - self._last_reminders >= REMINDER_CHECK_SECONDS:
             self._last_reminders = now
             await self.send_event_reminders(context, now)
+            await self.send_digests(context, now)
         if now - self._last_purge >= 3600:
             self._last_purge = now
             await asyncio.to_thread(self._store.purge, now)
@@ -422,7 +507,8 @@ class Scheduler:
         for alarm in await asyncio.to_thread(self._store.claim_due, now):
             label = "" if alarm.text == "Будильник" else f": {alarm.text}"
             when = datetime.fromtimestamp(alarm.fire_at, TZ)
-            sent = await context.notifier.send(alarm.chat_id, f"⏰ Будильник{label} ({when:%H:%M})")
+            buttons = [[{"text": f"😴 Отложить на {SNOOZE_MINUTES} мин", "callback_data": snooze_callback(alarm.id)}]]
+            sent = await context.notifier.send(alarm.chat_id, f"⏰ Будильник{label} ({when:%H:%M})", buttons)
             if sent is None and now - alarm.fire_at < RETRY_WINDOW_SECONDS:
                 await asyncio.to_thread(self._store.release, alarm.id)
 
@@ -452,8 +538,43 @@ class Scheduler:
                 continue
             key = self._store.event_key(event.public_id, event.start)
             text = f"🔔 Через {max(1, round(minutes_left))} мин: {event.label} «{event.title}», {event.when()}"
+            movable = hasattr(context.calendar, "prepare") and not getattr(event, "recurring", False)
             for user_id, chat_id in targets.items():
                 if not await asyncio.to_thread(self._store.mark_reminded, user_id, key, now):
                     continue
-                if await context.notifier.send(chat_id, text) is None:
+                buttons = [[open_day_button(context.webapp_url)]]
+                if movable:
+                    later = (event.start + timedelta(minutes=POSTPONE_MINUTES)).astimezone(TZ)
+                    arguments = {"event_id": event.public_id, "date": later.date().isoformat(),
+                                 "start_time": f"{later:%H:%M}"}
+                    token = await asyncio.to_thread(
+                        self._store.store_postpone, user_id, chat_id, arguments, event.start.timestamp(), now
+                    )
+                    buttons.append([{
+                        "text": f"⏩ Перенести на {POSTPONE_MINUTES} мин", "callback_data": postpone_callback(token),
+                    }])
+                if await context.notifier.send(chat_id, text, buttons) is None:
                     await asyncio.to_thread(self._store.unmark_reminded, user_id, key)
+
+    async def send_digests(self, context: SchedulerContext, now: float) -> None:
+        """Утренняя сводка раз в день с 08:00 (если ядро было выключено — до 11:00)."""
+        moment = datetime.fromtimestamp(now, TZ)
+        if context.digest is None or not DIGEST_HOUR <= moment.hour < DIGEST_LAST_HOUR:
+            return
+        settings = await asyncio.to_thread(self._store.digest_settings)
+        targets = {user_id: chat_id for user_id, (chat_id, enabled) in settings.items() if enabled}
+        # Владелец получает сводку, пока сам её не выключит.
+        if context.owner_id is not None and context.owner_id not in settings:
+            targets[context.owner_id] = context.owner_id
+        day = moment.date().isoformat()
+        for user_id, chat_id in targets.items():
+            if not await asyncio.to_thread(self._store.claim_digest, user_id, chat_id, day):
+                continue
+            try:
+                text = await context.digest(user_id)
+            except Exception as exc:  # сводка не должна останавливать планировщик
+                logger.warning("Не удалось собрать утреннюю сводку: %s", type(exc).__name__)
+                await asyncio.to_thread(self._store.release_digest, user_id)
+                continue
+            if await context.notifier.send(chat_id, text, [[open_day_button(context.webapp_url)]]) is None:
+                await asyncio.to_thread(self._store.release_digest, user_id)

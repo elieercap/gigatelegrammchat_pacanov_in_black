@@ -16,8 +16,8 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import (
     BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats,
-    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonDefault, MenuButtonWebApp,
-    Message, WebAppInfo,
+    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, MenuButtonDefault,
+    MenuButtonWebApp, Message, ReplyKeyboardMarkup, WebAppInfo,
 )
 from aiogram.utils.token import TokenValidationError
 import httpx
@@ -95,6 +95,31 @@ class MenuAction(CallbackData, prefix="menu"):
     action: Literal["home", "today", "week", "mail", "mail_more", "mail_important", "todo", "shopping", "alarms"]
 
 
+# Кнопки в сообщениях, которые присылает планировщик ядра (см. agent_protocol).
+class AlarmSnooze(CallbackData, prefix="snooze"):
+    alarm_id: int
+
+
+class EventPostpone(CallbackData, prefix="postpone"):
+    token: str
+
+
+class DigestToggle(CallbackData, prefix="digest"):
+    enabled: bool
+
+
+# Постоянные кнопки под полем ввода в личном чате.
+KEYBOARD_ACTIONS = {"📅 Сегодня": "today", "✉️ Почта": "mail", "✅ Дела": "todo", "🛒 Покупки": "shopping"}
+
+
+def main_keyboard() -> ReplyKeyboardMarkup:
+    labels = [KeyboardButton(text=label) for label in KEYBOARD_ACTIONS]
+    return ReplyKeyboardMarkup(
+        keyboard=[labels[:2], labels[2:]], resize_keyboard=True, is_persistent=True,
+        input_field_placeholder="Напиши, скажи голосом или нажми кнопку",
+    )
+
+
 def menu_button(label: str, action: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(text=label, callback_data=MenuAction(action=action).pack())
 
@@ -113,6 +138,14 @@ def home_keyboard() -> InlineKeyboardMarkup:
         [menu_button("✉️ Почта", "mail"), menu_button("⏰ Будильники", "alarms")],
         [menu_button("✅ Дела", "todo"), menu_button("🛒 Покупки", "shopping")],
     ]
+    if WEBAPP_URL:
+        rows.insert(0, [webapp_button()])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def digest_keyboard(enabled: bool) -> InlineKeyboardMarkup:
+    toggle = "🔕 Не присылать по утрам" if enabled else "🔔 Присылать каждое утро в 8:00"
+    rows = [[InlineKeyboardButton(text=toggle, callback_data=DigestToggle(enabled=not enabled).pack())]]
     if WEBAPP_URL:
         rows.insert(0, [webapp_button()])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -270,6 +303,67 @@ async def on_calendar_confirmation(
     with suppress(TelegramBadRequest):
         await message.edit_reply_markup(reply_markup=None)
     await message.answer(result)
+
+
+def _private_message(query: CallbackQuery) -> Message | None:
+    message = query.message
+    if not isinstance(message, Message) or message.chat.type != ChatType.PRIVATE:
+        return None
+    return message
+
+
+@dp.callback_query(AlarmSnooze.filter())
+async def on_alarm_snooze(query: CallbackQuery, callback_data: AlarmSnooze, assistant: CoreClient) -> None:
+    message = _private_message(query)
+    if message is None:
+        await query.answer("Будильники доступны в личном чате с ботом.", show_alert=True)
+        return
+    try:
+        result = await assistant.snooze_alarm(callback_data.alarm_id, query.from_user.id, message.chat.id)
+    except Exception:
+        logger.exception("Не удалось отложить будильник")
+        await query.answer("Не удалось отложить будильник. Попробуй ещё раз.", show_alert=True)
+        return
+    with suppress(TelegramBadRequest):
+        await query.answer()
+    with suppress(TelegramBadRequest):
+        await message.edit_reply_markup(reply_markup=None)
+    await message.answer(result)
+
+
+@dp.callback_query(EventPostpone.filter())
+async def on_event_postpone(query: CallbackQuery, callback_data: EventPostpone, assistant: CoreClient) -> None:
+    message = _private_message(query)
+    if message is None:
+        await query.answer("Это действие доступно в личном чате с ботом.", show_alert=True)
+        return
+    with suppress(TelegramBadRequest):
+        await query.answer()
+    try:
+        response = await assistant.postpone_event(callback_data.token, query.from_user.id, message.chat.id)
+    except Exception:
+        logger.exception("Не удалось подготовить перенос события")
+        await message.answer("Не удалось подготовить перенос. Попроси перенести событие сообщением.")
+        return
+    await send_answer(message, response.text, keyboard=response_keyboard(response))
+
+
+@dp.callback_query(DigestToggle.filter())
+async def on_digest_toggle(query: CallbackQuery, callback_data: DigestToggle, assistant: CoreClient) -> None:
+    message = _private_message(query)
+    if message is None:
+        await query.answer("Сводка доступна в личном чате с ботом.", show_alert=True)
+        return
+    try:
+        result, enabled = await assistant.digest(query.from_user.id, message.chat.id, callback_data.enabled)
+    except Exception:
+        logger.exception("Не удалось изменить настройку утренней сводки")
+        await query.answer("Не удалось сохранить настройку. Попробуй ещё раз.", show_alert=True)
+        return
+    with suppress(TelegramBadRequest):
+        await query.answer(result)
+    with suppress(TelegramBadRequest):
+        await message.edit_reply_markup(reply_markup=digest_keyboard(enabled))
 
 
 def settings_keyboard(show_transcript: bool, is_admin: bool) -> InlineKeyboardMarkup:
@@ -448,6 +542,21 @@ async def show_mail(
     await send_answer(m, text, keyboard=mail_keyboard(limit))
 
 
+@dp.message(Command("digest"))
+async def cmd_digest(m: Message, assistant: CoreClient) -> None:
+    if m.chat.type != ChatType.PRIVATE or m.from_user is None:
+        await m.answer("Сводка доступна в личном чате с ботом.")
+        return
+    async with temporary_progress(m, "Собираю сводку на день"):
+        try:
+            text, enabled = await assistant.digest(m.from_user.id, m.chat.id)
+        except Exception:
+            logger.exception("Не удалось собрать сводку на день")
+            await m.answer("Не удалось собрать сводку. Попробуй ещё раз.")
+            return
+    await send_answer(m, text, keyboard=digest_keyboard(enabled))
+
+
 @dp.message(Command("mail"))
 async def cmd_mail(m: Message, assistant: CoreClient) -> None:
     if m.chat.type != ChatType.PRIVATE or m.from_user is None:
@@ -507,11 +616,13 @@ async def cmd_start(m: Message, assistant: CoreClient) -> None:
             await assistant.register(m.from_user.id, m.chat.id)
         except Exception as exc:
             logger.warning("Не удалось учесть запуск бота: %s", type(exc).__name__)
-    keyboard = home_keyboard() if m.chat.type == ChatType.PRIVATE else None
-    await m.answer(
-        "Привет! Напиши сообщение, отправь голосовое или фото с текстом. Список команд покажет /help.",
-        reply_markup=keyboard,
-    )
+    greeting = "Привет! Напиши сообщение, отправь голосовое или фото с текстом. Список команд покажет /help."
+    if m.chat.type != ChatType.PRIVATE:
+        await m.answer(greeting)
+        return
+    # Постоянные кнопки под полем ввода и быстрые действия в отдельном сообщении.
+    await m.answer(greeting, reply_markup=main_keyboard())
+    await m.answer("Что открыть?", reply_markup=home_keyboard())
 
 
 @dp.message(Command("app"))
@@ -549,6 +660,7 @@ async def cmd_help(m: Message) -> None:
         text += "\n/mail — непрочитанные письма."
         text += "\n/alarms — мои будильники. Поставить: «Поставь будильник на 7:00» или «через 5 минут»."
         text += "\n/reminders — напоминания за 30 минут до событий календаря."
+        text += "\n/digest — сводка на день; её можно получать каждое утро в 8:00."
         text += "\n/todo — список задач.\n/todo add <название> — добавить задачу."
         text += "\n/shopping — покупки.\n/shopping add <название> — добавить покупку."
         text += "\nК фото можно добавить подпись, например «Добавь это в список покупок»."
@@ -693,6 +805,20 @@ async def on_photo(m: Message, assistant: CoreClient) -> None:
             await m.answer("Не удалось обработать фото. Попробуй ещё раз.")
 
 
+@dp.message(F.chat.type == ChatType.PRIVATE, F.text.in_(KEYBOARD_ACTIONS))
+async def on_keyboard_button(m: Message, assistant: CoreClient) -> None:
+    if m.from_user is None:
+        return
+    action, user_id = KEYBOARD_ACTIONS[m.text], m.from_user.id
+    if action in ("todo", "shopping"):
+        await show_list(m, assistant, action, user_id=user_id)
+    elif action == "mail":
+        await show_mail(m, assistant, user_id)
+    else:
+        async with temporary_progress(m, "Обрабатываю запрос") as progress:
+            await reply(m, _QUICK_REQUESTS[action], assistant, progress, user_id=user_id)
+
+
 @dp.message(F.text)
 async def on_text(m: Message, assistant: CoreClient) -> None:
     if m.text.startswith("/"):
@@ -742,6 +868,7 @@ async def run_bot() -> None:
                      BotCommand(command="mail", description="Непрочитанные письма"),
                      BotCommand(command="alarms", description="Мои будильники"),
                      BotCommand(command="reminders", description="Напоминания о событиях"),
+                     BotCommand(command="digest", description="Сводка на день"),
                      BotCommand(command="version", description="Версия бота"),
                      BotCommand(command="todo", description="Список задач"),
                      BotCommand(command="shopping", description="Список покупок"),

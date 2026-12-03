@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 
 from .agent_protocol import (
     MAX_IMAGE_SIZE, MAX_ITEM_ID, MAX_ITEM_TITLE, MAX_LIST_PAGE, MAX_REPLY_OPTIONS, PROGRESS_MEDIA_TYPE,
-    ListOperation, Progress, Stage,
+    TOKEN_PATTERN, ListOperation, Progress, Stage,
 )
 from .backends import IncompleteTranscription, OCRUnavailable
 from .conversation import ConversationService, TelegramAccessDenied
@@ -107,6 +107,21 @@ class MailRequest(UserRequest):
     important: bool = Field(default=False, strict=True)
 
 
+class SnoozeRequest(UserRequest):
+    action: Literal["snooze_alarm"]
+    alarm_id: int = Field(gt=0, le=MAX_ITEM_ID, strict=True)
+
+
+class PostponeRequest(UserRequest):
+    action: Literal["postpone_event"]
+    token: str = Field(pattern=TOKEN_PATTERN)
+
+
+class DigestRequest(UserRequest):
+    action: Literal["digest"]
+    enabled: bool | None = Field(default=None, strict=True)
+
+
 class ListRequest(UserRequest):
     action: Literal["todo", "shopping"]
     operation: ListOperation
@@ -126,7 +141,7 @@ class ListRequest(UserRequest):
 Action = (
     AnswerRequest | PhotoRequest | TranscribeRequest | ConfirmationRequest | DeleteDataRequest
     | GetSettingsRequest | SetSettingsRequest | AdminStatusRequest | ListRequest | ReplyChoiceRequest
-    | ResetContextRequest | RegisterRequest | MailRequest
+    | ResetContextRequest | RegisterRequest | MailRequest | SnoozeRequest | PostponeRequest | DigestRequest
 )
 AgentRequest = AnswerRequest | PhotoRequest | ReplyChoiceRequest
 AssistantRequest = TypeAdapter(Annotated[Action, Field(discriminator="action")])
@@ -217,6 +232,12 @@ async def _perform_action(
                 result = await service.unread_mail(
                     payload.user_id, payload.chat_id, payload.limit, important=payload.important,
                 )
+            elif isinstance(payload, SnoozeRequest):
+                result = await service.snooze_alarm(payload.user_id, payload.chat_id, payload.alarm_id)
+            elif isinstance(payload, PostponeRequest):
+                return await service.postpone_event(payload.token, payload.user_id, payload.chat_id)
+            elif isinstance(payload, DigestRequest):
+                return await service.digest(payload.user_id, payload.chat_id, payload.enabled)
             elif isinstance(payload, ListRequest):
                 return await service.personal_list(
                     payload.action, payload.user_id, payload.chat_id, payload.operation,

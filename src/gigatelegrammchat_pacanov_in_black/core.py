@@ -77,6 +77,8 @@ class CoreRuntime:
         self.notifier: TelegramNotifier | None = None
         # Токен Telegram нужен ядру для проверки подписи initData мини-приложения.
         self.telegram_token = ""
+        # Адрес мини-приложения для кнопок в сообщениях планировщика.
+        self.webapp_url = ""
         self.scheduler = Scheduler(self.alarm_store, self.scheduler_context)
         self.user_locks = tuple(asyncio.Lock() for _ in range(64))
         self.settings_lock = asyncio.Lock()
@@ -128,6 +130,8 @@ class CoreRuntime:
             calendar=getattr(conversation.assistant, "calendar", None),
             owner_id=conversation.owner_id,
             has_access=conversation.has_personal_access,
+            webapp_url=self.webapp_url,
+            digest=conversation.morning_digest,
         )
 
     async def clean_expired_data(self) -> None:
@@ -177,6 +181,8 @@ class CoreRuntime:
         self.active_model = config.chat_model
         bot_token = values.get("BOT_TOKEN", "").strip()
         self.telegram_token = bot_token if self.telegram_enabled else ""
+        webapp_url = values.get("WEBAPP_URL", "").strip()
+        self.webapp_url = webapp_url if webapp_url.startswith("https://") else ""
         self.notifier = (
             TelegramNotifier(bot_token, self.model_client) if self.telegram_enabled and bot_token else None
         )
