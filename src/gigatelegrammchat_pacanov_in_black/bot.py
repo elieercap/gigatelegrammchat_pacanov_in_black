@@ -405,6 +405,7 @@ async def cmd_help(m: Message) -> None:
         text += "\n/todo — список задач.\n/todo add <название> — добавить задачу."
         text += "\n/shopping — покупки.\n/shopping add <название> — добавить покупку."
         text += "\nК фото можно добавить подпись, например «Добавь это в список покупок»."
+        text += "\n/new — очистить контекст и начать новый разговор."
         text += "\n/settings — личные настройки.\n/delete_data — удалить сохранённые ботом данные."
     await m.answer(text)
 
@@ -412,6 +413,20 @@ async def cmd_help(m: Message) -> None:
 @dp.message(Command("version"))
 async def cmd_version(m: Message) -> None:
     await m.answer(project_version_text())
+
+
+@dp.message(Command("new"))
+async def cmd_new(m: Message, assistant: CoreClient) -> None:
+    if m.chat.type != ChatType.PRIVATE or m.from_user is None:
+        await m.answer("Начать новый разговор можно в личном чате с ботом.")
+        return
+    try:
+        result = await assistant.reset_context(m.from_user.id, m.chat.id)
+    except Exception:
+        logger.exception("Не удалось очистить контекст разговора")
+        await m.answer("Не удалось начать новый разговор. Попробуй ещё раз.")
+        return
+    await m.answer(result)
 
 
 @dp.message(Command("settings"))
@@ -575,6 +590,7 @@ async def run_bot() -> None:
                      BotCommand(command="version", description="Версия бота"),
                      BotCommand(command="todo", description="Список задач"),
                      BotCommand(command="shopping", description="Список покупок"),
+                     BotCommand(command="new", description="Начать новый разговор"),
                      BotCommand(command="settings", description="Настройки"),
                      BotCommand(command="myid", description="Мой Telegram ID"),
                      BotCommand(command="delete_data", description="Удалить мои данные")],

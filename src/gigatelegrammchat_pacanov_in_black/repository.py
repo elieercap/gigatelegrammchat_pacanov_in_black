@@ -10,12 +10,16 @@ from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import mkstemp
+from time import time
 
 from cryptography.fernet import Fernet
 
 from .agent_protocol import REPLY_BUTTON_TOOL, ListKind
 
 MAX_PENDING_CONFIRMATIONS = 100
+COMPLETED_TODO_RETENTION_SECONDS = 24 * 60 * 60
+CONTEXT_RETENTION_SECONDS = 30 * 24 * 60 * 60
+MAX_STORED_MESSAGES = 160
 LIST_TABLES: dict[ListKind, str] = {"todo": "todo_list", "shopping": "shopping_list"}
 
 
@@ -24,6 +28,14 @@ class ListItem:
     id: int
     title: str
     done: bool
+
+
+@dataclass(frozen=True)
+class ChatContext:
+    summary: str
+    recent: list[dict]
+    older: list[dict]
+    through_id: int | None
 
 
 class SQLiteRepository:
@@ -73,6 +85,13 @@ class SQLiteRepository:
                     payload BLOB NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS messages_session_id ON messages(session_id);
+                CREATE TABLE IF NOT EXISTS session_context (
+                    session_id TEXT NOT NULL PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                    summary BLOB,
+                    last_activity REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS session_context_last_activity
+                    ON session_context(last_activity);
                 CREATE TABLE IF NOT EXISTS pending_confirmations (
                     confirmation_id TEXT NOT NULL PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -91,7 +110,8 @@ class SQLiteRepository:
                     id INTEGER PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                     title BLOB NOT NULL,
-                    done INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1))
+                    done INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1)),
+                    completed_at REAL
                 );
                 CREATE INDEX IF NOT EXISTS todo_list_user_id_id
                     ON todo_list(user_id, id DESC);
@@ -111,6 +131,34 @@ class SQLiteRepository:
             ).fetchone()
             if not hmac.compare_digest(stored_check, key_check):
                 raise ValueError("Ключ шифрования не соответствует базе ассистента.")
+            columns = {column[1] for column in connection.execute("PRAGMA table_info(todo_list)")}
+            if "completed_at" not in columns:
+                connection.execute("ALTER TABLE todo_list ADD COLUMN completed_at REAL")
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS todo_list_completed_at "
+                "ON todo_list(completed_at) WHERE completed_at IS NOT NULL"
+            )
+            connection.execute(
+                "UPDATE todo_list SET completed_at = ? WHERE done = 1 AND completed_at IS NULL",
+                (time(),),
+            )
+            latest = connection.execute(
+                """
+                SELECT sessions.id, messages.payload
+                FROM sessions
+                JOIN messages ON messages.id = (
+                    SELECT id FROM messages WHERE session_id = sessions.id ORDER BY id DESC LIMIT 1
+                )
+                """
+            ).fetchall()
+            connection.executemany(
+                """
+                INSERT INTO session_context (session_id, last_activity) VALUES (?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET last_activity =
+                    MAX(session_context.last_activity, excluded.last_activity)
+                """,
+                [(session, json.loads(cipher.decrypt(payload))["created_at"]) for session, payload in latest],
+            )
             for kind, table in LIST_TABLES.items():
                 connection.execute(
                     f"""INSERT INTO assistant_metadata (name, value)
@@ -178,11 +226,22 @@ class SQLiteRepository:
 
     def set_list_item_done(self, kind: ListKind, user_id: int, item_id: int, done: bool) -> str | None:
         table = LIST_TABLES[kind]
+        owner = self._user_scope(user_id)
         with self._connection() as connection:
-            row = connection.execute(
-                f"UPDATE {table} SET done = ? WHERE id = ? AND user_id = ? RETURNING title",
-                (int(done), item_id, self._user_scope(user_id)),
-            ).fetchone()
+            if kind == "todo":
+                row = connection.execute(
+                    """
+                    UPDATE todo_list
+                    SET done = ?, completed_at = CASE WHEN ? THEN COALESCE(completed_at, ?) END
+                    WHERE id = ? AND user_id = ? RETURNING title
+                    """,
+                    (int(done), done, time(), item_id, owner),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    f"UPDATE {table} SET done = ? WHERE id = ? AND user_id = ? RETURNING title",
+                    (int(done), item_id, owner),
+                ).fetchone()
             return self._decrypt(row[0])["title"] if row else None
 
     def delete_list_item(self, kind: ListKind, user_id: int, item_id: int) -> str | None:
@@ -246,11 +305,110 @@ class SQLiteRepository:
         with self._connection() as connection:
             connection.execute("INSERT OR IGNORE INTO users (id) VALUES (?)", (owner,))
             connection.execute(
+                """
+                DELETE FROM sessions WHERE id = ? AND id IN (
+                    SELECT session_id FROM session_context WHERE last_activity < ?
+                )
+                """,
+                (session, now - CONTEXT_RETENTION_SECONDS),
+            )
+            connection.execute(
                 "INSERT OR IGNORE INTO sessions (id, user_id) VALUES (?, ?)", (session, owner)
+            )
+            connection.execute(
+                """
+                INSERT INTO session_context (session_id, last_activity) VALUES (?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET last_activity =
+                    MAX(session_context.last_activity, excluded.last_activity)
+                """,
+                (session, now),
             )
             connection.executemany(
                 "INSERT INTO messages (session_id, payload) VALUES (?, ?)",
                 [(session, payload) for payload in messages],
+            )
+            connection.execute(
+                """
+                DELETE FROM messages WHERE session_id = ? AND id < (
+                    SELECT id FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?
+                )
+                """,
+                (session, session, MAX_STORED_MESSAGES - 1),
+            )
+
+    def chat_context(
+        self, user_id: int, chat_id: int, now: float, recent_limit: int, batch_size: int, min_batch: int
+    ) -> ChatContext:
+        session = self._chat_scope(user_id, chat_id)
+        with self._connection() as connection:
+            connection.execute("BEGIN")
+            row = connection.execute(
+                "SELECT summary FROM session_context WHERE session_id = ? AND last_activity >= ?",
+                (session, now - CONTEXT_RETENTION_SECONDS),
+            ).fetchone()
+            if row is None:
+                return ChatContext("", [], [], None)
+            summary = self._decrypt(row[0])["text"] if row[0] is not None else ""
+            recent = connection.execute(
+                "SELECT id, payload FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+                (session, recent_limit),
+            ).fetchall()
+            older = []
+            if len(recent) == recent_limit:
+                older = connection.execute(
+                    """
+                    SELECT id, payload FROM messages
+                    WHERE session_id = ? AND id < ? ORDER BY id LIMIT ?
+                    """,
+                    (session, recent[-1][0], batch_size),
+                ).fetchall()
+        if len(older) < min_batch:
+            older = []
+        return ChatContext(
+            summary=summary,
+            recent=[self._decrypt(payload) for _, payload in reversed(recent)],
+            older=[self._decrypt(payload) for _, payload in older],
+            through_id=older[-1][0] if older else None,
+        )
+
+    def compact_context(self, user_id: int, chat_id: int, through_id: int, summary: str) -> None:
+        session = self._chat_scope(user_id, chat_id)
+        encrypted = self._encrypt({"text": summary})
+        with self._connection() as connection:
+            updated = connection.execute(
+                """
+                UPDATE session_context SET summary = ?
+                WHERE session_id = ? AND EXISTS (
+                    SELECT 1 FROM messages WHERE session_id = ? AND id = ?
+                )
+                """,
+                (encrypted, session, session, through_id),
+            ).rowcount
+            if updated:
+                connection.execute(
+                    "DELETE FROM messages WHERE session_id = ? AND id <= ?",
+                    (session, through_id),
+                )
+
+    def reset_context(self, user_id: int, chat_id: int) -> None:
+        session = self._chat_scope(user_id, chat_id)
+        owner = self._user_scope(user_id)
+        with self._connection() as connection:
+            connection.execute("DELETE FROM sessions WHERE id = ?", (session,))
+            connection.execute(
+                "DELETE FROM pending_confirmations WHERE user_id = ? AND chat_id = ?", (owner, session)
+            )
+
+    def purge_expired_data(self, now: float) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                "DELETE FROM sessions WHERE id IN (SELECT session_id FROM session_context WHERE last_activity < ?)",
+                (now - CONTEXT_RETENTION_SECONDS,),
+            )
+            connection.execute("DELETE FROM pending_confirmations WHERE expires_at <= ?", (now,))
+            connection.execute(
+                "DELETE FROM todo_list WHERE done = 1 AND completed_at <= ?",
+                (now - COMPLETED_TODO_RETENTION_SECONDS,),
             )
 
     def history(self, user_id: int, chat_id: int, limit: int) -> list[dict]:
@@ -349,7 +507,7 @@ class SQLiteRepository:
 
     def take_reply_option(
         self, choice_id: str, user_id: int, chat_id: int, index: int, now: float
-    ) -> tuple[str, str] | None:
+    ) -> tuple[str, str, str] | None:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
@@ -369,7 +527,7 @@ class SQLiteRepository:
             connection.execute(
                 "DELETE FROM pending_confirmations WHERE confirmation_id = ?", (choice_id,)
             )
-            return data["message"], data["options"][index]
+            return data["message"], data["options"][index], data.get("source", "")
 
     def clear_confirmations(self) -> None:
         with self._connection() as connection:

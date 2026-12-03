@@ -73,6 +73,10 @@ class ConfirmationRequest(UserRequest):
     confirmation_id: str = Field(pattern=r"^[A-Za-z0-9_-]{36}$")
 
 
+class ResetContextRequest(UserRequest):
+    action: Literal["reset_context"]
+
+
 class DeleteDataRequest(UserRequest):
     action: Literal["delete_data"]
 
@@ -109,6 +113,7 @@ class ListRequest(UserRequest):
 Action = (
     AnswerRequest | PhotoRequest | TranscribeRequest | ConfirmationRequest | DeleteDataRequest
     | GetSettingsRequest | SetSettingsRequest | AdminStatusRequest | ListRequest | ReplyChoiceRequest
+    | ResetContextRequest
 )
 AgentRequest = AnswerRequest | PhotoRequest | ReplyChoiceRequest
 AssistantRequest = TypeAdapter(Annotated[Action, Field(discriminator="action")])
@@ -175,6 +180,8 @@ async def perform_action(
                 result = await service.resolve(
                     payload.action, payload.confirmation_id, payload.user_id, payload.chat_id
                 )
+            elif isinstance(payload, ResetContextRequest):
+                result = await service.reset_context(payload.user_id, payload.chat_id)
             elif isinstance(payload, DeleteDataRequest):
                 result = await service.delete_data(payload.user_id, payload.chat_id)
             elif isinstance(payload, (GetSettingsRequest, SetSettingsRequest)):

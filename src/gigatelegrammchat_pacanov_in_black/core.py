@@ -7,7 +7,7 @@ import os
 import secrets
 import sys
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from time import time
@@ -65,6 +65,7 @@ class CoreRuntime:
         async with httpx.AsyncClient() as client:
             self.model_client = client
             app_logger.addHandler(self.journal)
+            maintenance = asyncio.create_task(self.clean_expired_data())
             try:
                 try:
                     values = await asyncio.to_thread(read_settings, self.env_path)
@@ -78,10 +79,23 @@ class CoreRuntime:
                 logger.info("Ядро запущено.")
                 yield
             finally:
+                maintenance.cancel()
                 try:
-                    await self.bot.stop()
+                    with suppress(asyncio.CancelledError):
+                        await maintenance
                 finally:
-                    app_logger.removeHandler(self.journal)
+                    try:
+                        await self.bot.stop()
+                    finally:
+                        app_logger.removeHandler(self.journal)
+
+    async def clean_expired_data(self) -> None:
+        while True:
+            try:
+                await asyncio.to_thread(self.repository.purge_expired_data, time())
+            except SQLiteError:
+                logger.warning("Не удалось очистить истёкшие записи ассистента.")
+            await asyncio.sleep(3600)
 
     def configure_assistant(self, values: dict[str, str]) -> None:
         try:

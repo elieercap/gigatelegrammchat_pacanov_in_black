@@ -19,8 +19,12 @@ from .list_service import LIST_NAMES, ListService, UserListTools
 
 CONFIRMATION_TTL = 600
 REPLY_OPTIONS_TTL = 24 * 60 * 60
-HISTORY_MESSAGES = 12
-HISTORY_CHARS_PER_MESSAGE = 3_000
+RECENT_HISTORY_MESSAGES = 24
+RECENT_HISTORY_CHARS = 36_000
+MAX_RECENT_MESSAGE_CHARS = 8_000
+COMPACTION_BATCH = 24
+MIN_COMPACTION_BATCH = 12
+SUMMARY_TIMEOUT = 7
 logger = logging.getLogger(__name__)
 
 
@@ -86,16 +90,29 @@ class ConversationService:
     ) -> dict[str, object]:
         if progress is not None:
             progress(Stage.CONTEXT)
-        stored = await asyncio.to_thread(self.repository.history, user_id, user_id, HISTORY_MESSAGES)
-        history: list[ChatCompletionMessageParam] = [
-            {"role": "user" if entry["role"] == "user" else "assistant",
-             "content": entry["content"][:HISTORY_CHARS_PER_MESSAGE]}
-            for entry in stored
-        ]
+        context = await asyncio.to_thread(
+            self.repository.chat_context, user_id, user_id, time(),
+            RECENT_HISTORY_MESSAGES, COMPACTION_BATCH, MIN_COMPACTION_BATCH,
+        )
+        memory = context.summary
+        if context.through_id is not None:
+            try:
+                async with asyncio.timeout(SUMMARY_TIMEOUT):
+                    summary = await self.assistant.summarize_memory(
+                        memory, _history_messages(context.older, 1_500)
+                    )
+                if summary:
+                    await asyncio.to_thread(
+                        self.repository.compact_context, user_id, user_id, context.through_id, summary
+                    )
+                    memory = summary
+            except (APIError, TimeoutError, SQLiteError):
+                logger.warning("Не удалось свернуть ранний контекст личного чата.")
+        history = _recent_history(context.recent)
         allow_calendar = user_id == self.owner_id
         result, proposal = await self.assistant.respond(
             text, lists=UserListTools(self.lists, user_id), allow_calendar=allow_calendar,
-            history=history, progress=progress,
+            history=history, memory=memory, progress=progress,
         )
         response: dict[str, object] = {"result": result}
         if isinstance(proposal, CalendarProposal) and allow_calendar:
@@ -113,7 +130,8 @@ class ConversationService:
             await asyncio.to_thread(
                 self.repository.store_confirmation,
                 choice_id, user_id, user_id, REPLY_BUTTON_TOOL,
-                {"message": proposal.message, "options": proposal.options}, now + REPLY_OPTIONS_TTL, now,
+                {"message": proposal.message, "options": proposal.options, "source": text[:2_000]},
+                now + REPLY_OPTIONS_TTL, now,
             )
             response["reply_buttons"] = {"id": choice_id, "options": proposal.options}
         await self._save_exchange(user_id, text, result)
@@ -130,11 +148,11 @@ class ConversationService:
             )
             if selection is None:
                 return {"result": "Кнопка больше недоступна. Можно ответить сообщением."}
-            message, choice = selection
-            text = json.dumps(
-                {"выбранная кнопка": choice, "сообщение с кнопками": message},
-                ensure_ascii=False,
-            )
+            message, choice, source = selection
+            data = {"выбранная кнопка": choice, "сообщение с кнопками": message}
+            if source:
+                data["исходная просьба"] = source
+            text = json.dumps(data, ensure_ascii=False)
             try:
                 return await self._answer_private(text, user_id, progress)
             except (APIError, TimeoutError):
@@ -236,9 +254,38 @@ class ConversationService:
                 logger.warning("Не удалось сохранить результат изменения календаря в историю.")
             return result
 
+    async def reset_context(self, user_id: int, chat_id: int) -> str:
+        if user_id != chat_id:
+            raise TelegramAccessDenied("Начать новый разговор можно в личном чате с ботом.")
+        async with self.lock_for(user_id):
+            await asyncio.to_thread(self.repository.reset_context, user_id, chat_id)
+        return "Начали новый разговор. Что нужно сделать?"
+
     async def delete_data(self, user_id: int, chat_id: int) -> str:
         if user_id != chat_id:
             return "Удалить данные можно в личном чате с ботом."
         async with self.lock_for(user_id):
             await asyncio.to_thread(self.repository.delete_user, user_id)
         return "Твои настройки, сессии, история, списки и ожидающие подтверждения удалены."
+
+
+def _history_messages(entries: list[dict], chars_per_message: int) -> list[ChatCompletionMessageParam]:
+    return [
+        {"role": "user" if entry["role"] == "user" else "assistant",
+         "content": entry["content"][:chars_per_message]}
+        for entry in entries
+    ]
+
+
+def _recent_history(entries: list[dict]) -> list[ChatCompletionMessageParam]:
+    messages = _history_messages(entries, MAX_RECENT_MESSAGE_CHARS)
+    start = len(messages)
+    budget = RECENT_HISTORY_CHARS
+    # Берём запрос и ответ вместе, начиная с последних обменов.
+    while start >= 2:
+        size = len(messages[start - 2]["content"]) + len(messages[start - 1]["content"])
+        if size > budget:
+            break
+        budget -= size
+        start -= 2
+    return messages[start:]

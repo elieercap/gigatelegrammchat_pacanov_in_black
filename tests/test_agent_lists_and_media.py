@@ -1,9 +1,11 @@
 import asyncio
 import json
+import sqlite3
 from base64 import b64encode
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import time
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
@@ -21,6 +23,9 @@ from gigatelegrammchat_pacanov_in_black.bot import (
 from gigatelegrammchat_pacanov_in_black.conversation import ConversationService
 from gigatelegrammchat_pacanov_in_black.core import CoreRuntime, create_app
 from gigatelegrammchat_pacanov_in_black.core_client import CoreClient
+from gigatelegrammchat_pacanov_in_black.repository import (
+    COMPLETED_TODO_RETENTION_SECONDS, CONTEXT_RETENTION_SECONDS,
+)
 
 JPEG = b"\xff\xd8\xff\xe0fake-jpeg"
 
@@ -41,6 +46,7 @@ class AgentIntegrationTests(IsolatedAsyncioTestCase):
         directory = Path(self.enterContext(TemporaryDirectory()))
         runtime = CoreRuntime(directory / ".env", directory / "test.sqlite3")
         runtime.repository.initialize()
+        self.repository = runtime.repository
         self.backend = SimpleNamespace(
             chat=AsyncMock(),
             complete=AsyncMock(return_value="Ответ для группы."),
@@ -187,7 +193,10 @@ class AgentIntegrationTests(IsolatedAsyncioTestCase):
             if messages[-1]["role"] == "tool":
                 return ChatCompletionMessage(role="assistant", content="Сохранено.")
             choice = json.loads(messages[-1]["content"])
-            self.assertEqual(choice, {"выбранная кнопка": "В покупки", "сообщение с кнопками": prompt})
+            self.assertEqual(choice, {
+                "выбранная кнопка": "В покупки", "сообщение с кнопками": prompt,
+                "исходная просьба": "Предложи варианты для молока",
+            })
             self.assertIn(prompt, messages[2]["content"])
             return tool_call("add_to_shopping_list", {"title": "Молоко"})
 
@@ -209,6 +218,83 @@ class AgentIntegrationTests(IsolatedAsyncioTestCase):
         self.assertTrue(all("Кнопка больше недоступна" in item.text for item in repeated))
         items = await self.core.personal_list("shopping", "list", 101, 101)
         self.assertEqual([item["title"] for item in items["items"]], ["Молоко"])
+
+    async def test_long_context_is_compacted_and_combined_with_recent_turns(self) -> None:
+        now = time()
+        self.repository.append_exchange(101, 101, "Проект называется «Кедр».", "Принял.", now)
+        for number in range(17):
+            self.repository.append_exchange(101, 101, f"Деталь {number}", f"Ответ {number}", now)
+        self.repository.append_exchange(102, 102, "Чужой секрет", "Понял.", now)
+        self.backend.complete.return_value = "Проект называется «Кедр»."
+
+        async def answer(messages, _tools):
+            self.assertIn("Кедр", messages[0]["content"])
+            self.assertIn("Деталь 16", [entry["content"] for entry in messages])
+            self.assertNotIn("Чужой секрет", str(messages))
+            self.assertEqual(messages[-1]["content"], "Как называется проект?")
+            return ChatCompletionMessage(role="assistant", content="Кедр.")
+
+        self.backend.chat.side_effect = answer
+        response = await self.core.answer_for_user("Как называется проект?", 101, 101, progress=AsyncMock())
+        self.assertEqual(response.text, "Кедр.")
+        self.backend.complete.assert_awaited_once()
+        self.assertIn("Кедр", self.backend.complete.await_args.args[1])
+        self.assertEqual(len(self.repository.history(101, 101, 100)), 26)
+        context = self.repository.chat_context(101, 101, time(), 24, 24, 12)
+        self.assertIn("Кедр", context.summary)
+
+    async def test_new_and_expiry_clear_chat_context_and_keep_shopping(self) -> None:
+        now = time()
+        self.repository.append_exchange(101, 101, "Старый разговор", "Понял.", now - CONTEXT_RETENTION_SECONDS - 1)
+        self.repository.append_exchange(102, 102, "Новый разговор", "Понял.", now)
+        await self.core.personal_list("shopping", "add", 101, 101, title="Молоко")
+        self.assertFalse(self.repository.chat_context(101, 101, now, 24, 24, 12).recent)
+
+        self.repository.purge_expired_data(now)
+        self.assertFalse(self.repository.history(101, 101, 5))
+        self.assertTrue(self.repository.history(102, 102, 5))
+
+        self.backend.chat.side_effect = [
+            tool_call("offer_reply_buttons", {"message": "Продолжим?", "options": ["Да", "Нет"]}),
+            ChatCompletionMessage(role="assistant", content=""),
+        ]
+        answer = await self.core.answer_for_user("Спроси меня", 102, 102, progress=AsyncMock())
+        self.assertIsNotNone(answer.reply_options)
+        await self.core.reset_context(102, 102)
+        self.assertFalse(self.repository.history(102, 102, 5))
+        rejected = await self.core.choose_reply(answer.reply_options.id, 0, 102, 102, progress=AsyncMock())
+        self.assertIn("больше недоступна", rejected.text)
+        self.assertTrue((await self.core.personal_list("shopping", "list", 101, 101))["items"])
+
+    async def test_previous_database_gets_memory_and_completion_metadata(self) -> None:
+        now = time()
+        self.repository.append_exchange(101, 101, "Старый проект", "Принял.", now)
+        (item_id,) = self.repository.add_list_items("todo", 101, ["Сдано"])
+        self.repository.set_list_item_done("todo", 101, item_id, True)
+        with sqlite3.connect(self.repository.path) as connection:
+            connection.executescript("""
+                DROP TABLE session_context;
+                DROP INDEX todo_list_completed_at;
+                ALTER TABLE todo_list DROP COLUMN completed_at;
+            """)
+        self.repository.initialize()
+        self.assertTrue(self.repository.chat_context(101, 101, time(), 24, 24, 12).recent)
+        self.assertTrue((await self.core.personal_list("todo", "list", 101, 101))["items"][0]["done"])
+        self.repository.purge_expired_data(time() + COMPLETED_TODO_RETENTION_SECONDS + 1)
+        self.assertFalse((await self.core.personal_list("todo", "list", 101, 101))["items"])
+
+    async def test_cleanup_removes_completed_todos_and_keeps_reopened_todos(self) -> None:
+        expired, reopened, active = self.repository.add_list_items("todo", 101, ["Сдано", "Проверить", "Позвонить"])
+        (grocery,) = self.repository.add_list_items("shopping", 101, ["Молоко"])
+        self.repository.set_list_item_done("todo", 101, expired, True)
+        self.repository.set_list_item_done("todo", 101, reopened, True)
+        self.repository.set_list_item_done("todo", 101, reopened, False)
+        self.repository.set_list_item_done("shopping", 101, grocery, True)
+        self.repository.purge_expired_data(time() + COMPLETED_TODO_RETENTION_SECONDS + 1)
+        remaining = await self.core.personal_list("todo", "list", 101, 101)
+        self.assertEqual({item["id"] for item in remaining["items"]}, {active, reopened})
+        groceries = await self.core.personal_list("shopping", "list", 101, 101)
+        self.assertEqual([item["id"] for item in groceries["items"]], [grocery])
 
     async def test_group_cannot_request_ocr_or_use_private_context(self) -> None:
         await self.core.answer_photo(JPEG, "", 101, 101, progress=AsyncMock())
