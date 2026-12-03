@@ -2,20 +2,23 @@
 
 import os
 from base64 import b64encode
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass, field
 
 import httpx
-from openai import APIStatusError, AsyncOpenAI
+from openai import APIStatusError, AsyncOpenAI, OpenAIError
 from openai.types.chat import (
     ChatCompletionFunctionToolParam,
     ChatCompletionMessage,
     ChatCompletionMessageParam,
 )
 
+from .usage import record_model_call
+
 GIGACHAT_BASE_URL = "https://contest.ctai.dev/v1"
 GIGACHAT_ASR_MODEL = "GigaChat/GigaASR"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+PROVIDER_KEYS = {"gigachat": "TEAM_KEY", "openrouter": "OPENROUTER_API_KEY"}
 OPENROUTER_MULTIMODAL_MODEL = "google/gemini-2.5-flash-lite"
 OPENROUTER_ASR_MODEL = "qwen/qwen3-asr-1.7b"
 EMPTY_ANSWER = "(пустой ответ модели)"
@@ -35,6 +38,15 @@ def require_env(name: str, env: Mapping[str, str] | None = None) -> str:
     if not value:
         raise ValueError(f"Задайте {name} в .env или в окружении")
     return value
+
+
+def selected_provider(env: Mapping[str, str]) -> str:
+    provider = env.get("LLM_PROVIDER", "").strip().lower()
+    if provider:
+        return provider
+    if not env.get("TEAM_KEY", "").strip() and env.get("OPENROUTER_API_KEY", "").strip():
+        return "openrouter"
+    return "gigachat"
 
 
 def gigachat_model(env: Mapping[str, str] | None = None) -> str:
@@ -57,12 +69,12 @@ class BackendConfig:
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> BackendConfig:
         source = os.environ if env is None else env
-        provider = (source.get("LLM_PROVIDER", "").strip() or "openrouter").lower()
+        provider = selected_provider(source)
         if provider == "openrouter":
             return cls(
                 provider=provider,
                 base_url=OPENROUTER_BASE_URL,
-                api_key=require_env("OPENROUTER_API_KEY", source),
+                api_key=require_env(PROVIDER_KEYS[provider], source),
                 chat_model=source.get("OPENROUTER_MODEL") or OPENROUTER_MULTIMODAL_MODEL,
                 transcription_model=(
                     source.get("OPENROUTER_TRANSCRIPTION_MODEL") or OPENROUTER_ASR_MODEL
@@ -72,7 +84,7 @@ class BackendConfig:
             return cls(
                 provider=provider,
                 base_url=GIGACHAT_BASE_URL,
-                api_key=require_env("TEAM_KEY", source),
+                api_key=require_env(PROVIDER_KEYS[provider], source),
                 chat_model=gigachat_model(source),
                 transcription_model=GIGACHAT_ASR_MODEL,
             )
@@ -87,6 +99,22 @@ class LLMBackend:
             api_key=config.api_key,
             http_client=http_client,
         )
+
+    async def _call[Response](
+        self, model: str, operation: str, request: Awaitable[Response]
+    ) -> Response:
+        try:
+            response = await request
+        except OpenAIError:
+            record_model_call(self.config.provider, model, operation, status="error")
+            raise
+        record_model_call(
+            self.config.provider,
+            getattr(response, "model", None) or model,
+            operation,
+            getattr(response, "usage", None),
+        )
+        return response
 
     async def complete(self, system: str, text: str) -> str:
         message = await self.chat([
@@ -105,18 +133,26 @@ class LLMBackend:
         options = {"tools": tools} if tools else {}
         if force_tool is not None:
             options["tool_choice"] = {"type": "function", "function": {"name": force_tool}}
-        response = await self.client.chat.completions.create(
-            model=self.config.chat_model,
-            messages=messages,
-            **options,
+        response = await self._call(
+            self.config.chat_model,
+            "chat",
+            self.client.chat.completions.create(
+                model=self.config.chat_model,
+                messages=messages,
+                **options,
+            ),
         )
         return response.choices[0].message if response.choices else None
 
     async def transcribe(self, audio: bytes) -> str:
         try:
-            response = await self.client.audio.transcriptions.create(
-                model=self.config.transcription_model,
-                file=("voice.ogg", audio, "audio/ogg"),
+            response = await self._call(
+                self.config.transcription_model,
+                "transcribe",
+                self.client.audio.transcriptions.create(
+                    model=self.config.transcription_model,
+                    file=("voice.ogg", audio, "audio/ogg"),
+                ),
             )
         except APIStatusError as exc:
             if self.config.provider != "openrouter" or exc.status_code != 402:
@@ -125,7 +161,7 @@ class LLMBackend:
         return response.text.strip()
 
     async def _transcribe_openrouter_fallback(self, audio: bytes) -> str:
-        response = await self.client.chat.completions.create(
+        request = self.client.chat.completions.create(
             model=OPENROUTER_MULTIMODAL_MODEL,
             messages=[
                 {"role": "system", "content": (
@@ -142,6 +178,7 @@ class LLMBackend:
             ],
             max_tokens=4096,
         )
+        response = await self._call(OPENROUTER_MULTIMODAL_MODEL, "transcribe_fallback", request)
         if not response.choices:
             return ""
         choice = response.choices[0]
@@ -154,7 +191,7 @@ class LLMBackend:
         if self.config.provider != "openrouter":
             raise OCRUnavailable("Распознавание фото доступно с провайдером OpenRouter.")
         encoded = b64encode(image).decode("ascii")
-        response = await self.client.chat.completions.create(
+        request = self.client.chat.completions.create(
             model=OPENROUTER_MULTIMODAL_MODEL,
             messages=[
                 {"role": "system", "content": (
@@ -170,5 +207,6 @@ class LLMBackend:
             ],
             max_tokens=4096,
         )
+        response = await self._call(OPENROUTER_MULTIMODAL_MODEL, "ocr", request)
         text = (response.choices[0].message.content or "").strip() if response.choices else ""
         return "" if text == "NO_TEXT" else text[:12_000]

@@ -172,7 +172,8 @@ async def reply(m: Message, text: str, assistant: CoreClient, progress: ShowProg
             )
             await send_answer(m, response.text, keyboard=response_keyboard(response))
         else:
-            await send_answer(m, await assistant.answer(text))
+            user_id = m.from_user.id if m.from_user is not None and not m.from_user.is_bot else None
+            await send_answer(m, await assistant.answer(text, user_id, m.chat.id))
     except CoreActionError as exc:
         await m.answer(str(exc))
     except Exception:
@@ -412,7 +413,12 @@ async def on_list_action(query: CallbackQuery, callback_data: TodoAction, assist
 
 
 @dp.message(CommandStart())
-async def cmd_start(m: Message) -> None:
+async def cmd_start(m: Message, assistant: CoreClient) -> None:
+    if m.from_user is not None and not m.from_user.is_bot:
+        try:
+            await assistant.register(m.from_user.id, m.chat.id)
+        except Exception as exc:
+            logger.warning("Не удалось учесть запуск бота: %s", type(exc).__name__)
     await m.answer("Привет! Я твой ассистент. Напиши сообщение, отправь голосовое или фото с текстом. Список команд покажет /help.")
 
 
@@ -520,7 +526,8 @@ async def on_voice(m: Message, assistant: CoreClient) -> None:
             if data is None:
                 raise ValueError("Telegram не вернул файл голосового сообщения")
             with data:
-                transcript = await assistant.transcribe(data.read())
+                user_id = m.from_user.id if m.from_user is not None and not m.from_user.is_bot else None
+                transcript = await assistant.transcribe(data.read(), user_id)
         except CoreActionError as exc:
             await m.answer(str(exc))
             return

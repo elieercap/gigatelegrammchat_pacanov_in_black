@@ -9,7 +9,8 @@ from tempfile import NamedTemporaryFile
 from aiogram.utils.token import TokenValidationError, validate_token
 from dotenv import dotenv_values, set_key
 
-PROVIDER_KEYS = {"openrouter": "OPENROUTER_API_KEY", "gigachat": "TEAM_KEY"}
+from ..backends import PROVIDER_KEYS, selected_provider
+
 SECRETS = ("BOT_TOKEN", *PROVIDER_KEYS.values())
 MODELS = ("OPENROUTER_MODEL", "OPENROUTER_TRANSCRIPTION_MODEL", "GIGACHAT_MODEL")
 FIELDS = (*SECRETS, "LLM_PROVIDER", *MODELS)
@@ -45,13 +46,17 @@ def parse_telegram_admin_ids(value: str) -> frozenset[int]:
     return frozenset(map(int, ids))
 
 
-def validate_settings(values: dict[str, str]) -> None:
-    provider = values["LLM_PROVIDER"].lower() or "openrouter"
+def validate_settings(values: dict[str, str], *, require_telegram: bool = True) -> None:
+    provider = selected_provider(values)
     if provider not in PROVIDER_KEYS:
-        raise SettingsError("Выберите OpenRouter или GigaChat.")
-    for name in ("BOT_TOKEN", PROVIDER_KEYS[provider]):
-        if not values[name]:
-            raise SettingsError(f"Задайте {name}.")
+        raise SettingsError("Выберите GigaChat или OpenRouter.")
+    key = PROVIDER_KEYS[provider]
+    if not values[key]:
+        raise SettingsError(f"Задайте {key}.")
+    if not require_telegram:
+        return
+    if not values["BOT_TOKEN"]:
+        raise SettingsError("Задайте BOT_TOKEN.")
     try:
         validate_token(values["BOT_TOKEN"])
     except TokenValidationError:
@@ -71,11 +76,13 @@ def validate_updates(updates: dict[str, str]) -> dict[str, str]:
     return changes
 
 
-def apply_settings(path: Path, updates: dict[str, str]) -> dict[str, str]:
+def apply_settings(
+    path: Path, updates: dict[str, str], *, require_telegram: bool = True
+) -> dict[str, str]:
     changes = validate_updates(updates)
     if not changes:
         values = read_settings(path)
-        validate_settings(values)
+        validate_settings(values, require_telegram=require_telegram)
         return values
     with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
         draft = Path(temp.name)
@@ -85,7 +92,7 @@ def apply_settings(path: Path, updates: dict[str, str]) -> dict[str, str]:
         for name, value in changes.items():
             set_key(draft, name, value, encoding="utf-8")
         values = read_settings(draft)
-        validate_settings(values)
+        validate_settings(values, require_telegram=require_telegram)
         draft.replace(path)
         return values
     finally:

@@ -153,7 +153,7 @@ class AgentIntegrationTests(IsolatedAsyncioTestCase):
         ]
         status = SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
         message = SimpleNamespace(
-            chat=SimpleNamespace(type="private", id=101), from_user=SimpleNamespace(id=101),
+            chat=SimpleNamespace(type="private", id=101), from_user=SimpleNamespace(id=101, is_bot=False),
             answer=AsyncMock(return_value=status), voice=object(),
             bot=SimpleNamespace(download=AsyncMock(return_value=BytesIO(b"OggS"))),
         )

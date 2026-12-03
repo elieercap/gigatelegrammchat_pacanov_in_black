@@ -21,6 +21,7 @@ from .agent_protocol import (
 from .backends import IncompleteTranscription, OCRUnavailable
 from .conversation import ConversationService, TelegramAccessDenied
 from .list_service import ListInputError
+from .usage import track_activity
 
 logger = logging.getLogger(__name__)
 ASSISTANT_PATH = "/api/assistant"
@@ -48,12 +49,17 @@ class TranscribeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["transcribe"]
     audio: str = Field(min_length=1, max_length=MAX_ENCODED_AUDIO_SIZE)
+    user_id: int | None = Field(default=None, gt=0, strict=True)
 
 
 class UserRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     user_id: int = Field(gt=0, strict=True)
     chat_id: int = Field(strict=True)
+
+
+class RegisterRequest(UserRequest):
+    action: Literal["start"]
 
 
 class PhotoRequest(UserRequest):
@@ -113,7 +119,7 @@ class ListRequest(UserRequest):
 Action = (
     AnswerRequest | PhotoRequest | TranscribeRequest | ConfirmationRequest | DeleteDataRequest
     | GetSettingsRequest | SetSettingsRequest | AdminStatusRequest | ListRequest | ReplyChoiceRequest
-    | ResetContextRequest
+    | ResetContextRequest | RegisterRequest
 )
 AgentRequest = AnswerRequest | PhotoRequest | ReplyChoiceRequest
 AssistantRequest = TypeAdapter(Annotated[Action, Field(discriminator="action")])
@@ -160,8 +166,19 @@ def decode_photo(encoded: str) -> tuple[bytes, str]:
 async def perform_action(
     payload: Action, service: ConversationService, progress: Progress | None = None
 ) -> dict[str, object]:
+    user_id = None if isinstance(payload, DeleteDataRequest) else getattr(payload, "user_id", None)
+    action = f"{payload.action}.{payload.operation}" if isinstance(payload, ListRequest) else payload.action
+    async with track_activity(service.repository, "telegram", action, user_id):
+        return await _perform_action(payload, service, progress)
+
+
+async def _perform_action(
+    payload: Action, service: ConversationService, progress: Progress | None
+) -> dict[str, object]:
     try:
         async with asyncio.timeout(78 if isinstance(payload, AgentRequest) else 45):
+            if isinstance(payload, RegisterRequest):
+                return {"result": ""}
             if isinstance(payload, AnswerRequest):
                 return await service.answer(
                     payload.text, payload.user_id, payload.chat_id, progress=progress
