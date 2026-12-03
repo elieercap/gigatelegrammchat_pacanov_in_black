@@ -1,6 +1,6 @@
-"""Два раздельных Google-календаря (рабочий и семейный) как инструменты ассистента.
+"""Рабочий и семейный календари как инструменты ассистента; здесь же реализация для Google.
 
-Класс повторяет интерфейс календарного клиента MCP: ``list_tools()`` и ``call_tool()``,
+Базовый класс CalendarTools повторяет интерфейс календарного клиента MCP: ``list_tools()`` и ``call_tool()``,
 поэтому ядро и шлюз подтверждений работают с ним без изменений. Авторизация идёт
 через сервисный аккаунт Google: JWT подписывается ключом из JSON-файла, обмен
 на токен и запросы к Calendar API выполняются переданным HTTP-клиентом.
@@ -66,6 +66,7 @@ class Event:
     start: datetime
     end: datetime
     all_day: bool
+    recurring: bool = False
 
     @property
     def label(self) -> str:
@@ -187,37 +188,37 @@ class ServiceAccountTokens:
             return self._token
 
 
-class GoogleCalendarTools:
-    """Инструменты get/create/reschedule/cancel поверх двух Google-календарей."""
+class CalendarTools:
+    """Инструменты get/create/reschedule/cancel поверх рабочего и семейного календарей.
+
+    Объединение, сортировка, метки, проверка времени и тексты подтверждений общие;
+    подклассы реализуют доступ к конкретному сервису: _list, _fetch, _insert, _move, _remove.
+    """
 
     trusted_results = True
     prompt = PROMPT
+    missing_message = "Укажите хотя бы один календарь."
 
-    def __init__(
-        self,
-        account: Mapping[str, str],
-        calendars: Mapping[str, str],
-        http: HTTPClient,
-        *,
-        now: Callable[[], datetime] | None = None,
-        clock: Callable[[], float] | None = None,
-    ) -> None:
+    def __init__(self, calendars: Mapping[str, str], *, now: Callable[[], datetime] | None = None) -> None:
         self.calendars = {key: value for key, value in calendars.items() if key in CALENDAR_LABELS and value}
         if not self.calendars:
-            raise ValueError("Укажите хотя бы один ID календаря (GOOGLE_CALENDAR_WORK_ID / GOOGLE_CALENDAR_FAMILY_ID).")
+            raise ValueError(self.missing_message)
         self._now = now or (lambda: datetime.now(TZ))
-        self._http = http
-        self._tokens = ServiceAccountTokens(
-            account, http, clock or (lambda: self._now().timestamp())
-        )
 
-    @classmethod
-    def from_settings(cls, values: Mapping[str, str], http: HTTPClient) -> "GoogleCalendarTools":
-        account = load_service_account(values.get("GOOGLE_SERVICE_ACCOUNT_JSON", ""))
-        return cls(account, {
-            "work": values.get("GOOGLE_CALENDAR_WORK_ID", "").strip(),
-            "family": values.get("GOOGLE_CALENDAR_FAMILY_ID", "").strip(),
-        }, http)
+    async def _list(self, key: str, start: datetime, end: datetime) -> list[Event]:
+        raise NotImplementedError
+
+    async def _fetch(self, key: str, event_id: str) -> Event | None:
+        raise NotImplementedError
+
+    async def _insert(self, key: str, title: str, start: datetime, end: datetime) -> Event | None:
+        raise NotImplementedError
+
+    async def _move(self, event: Event, start: datetime, end: datetime) -> Event | None:
+        raise NotImplementedError
+
+    async def _remove(self, event: Event) -> None:
+        raise NotImplementedError
 
     # Описание инструментов --------------------------------------------------
 
@@ -397,6 +398,101 @@ class GoogleCalendarTools:
         events = [event for result in results if not isinstance(result, BaseException) for event in result]
         return sorted(events, key=lambda item: (item.start, item.calendar, item.title))
 
+    # Запись -----------------------------------------------------------------
+
+    def _calendar_key(self, value: object) -> str:
+        if value not in self.calendars:
+            raise CalendarInputError("Выбери календарь: work (рабочий) или family (семейный).")
+        return str(value)
+
+    def _interval(self, arguments: dict, *, default_minutes: int) -> tuple[datetime, datetime]:
+        try:
+            day = date.fromisoformat(arguments["date"])
+            hours, minutes = map(int, arguments["start_time"].split(":"))
+            start = datetime.combine(day, time(hours, minutes), TZ)
+        except (KeyError, ValueError, AttributeError):
+            raise CalendarInputError("Укажи дату YYYY-MM-DD и время начала HH:MM.") from None
+        if start < self._now() - timedelta(minutes=5):
+            raise CalendarInputError(
+                f"Время {_day(start)} {start:%H:%M} уже прошло. Уточни у пользователя дату."
+            )
+        duration = int(arguments.get("duration_minutes") or default_minutes)
+        return start, start + timedelta(minutes=duration)
+
+    @staticmethod
+    def _minutes(event: Event) -> int:
+        return max(5, int((event.end - event.start).total_seconds() // 60)) if not event.all_day else 60
+
+    def _split_id(self, public_id: object) -> tuple[str, str]:
+        if not isinstance(public_id, str) or not re.fullmatch(EVENT_ID_RE, public_id):
+            raise CalendarInputError("Неверный event_id. Найди событие через get_calendar_events.")
+        key, event_id = public_id.split(":", 1)
+        if key not in self.calendars:
+            raise CalendarInputError("Этот календарь не подключён.")
+        return key, event_id
+
+    async def _event(self, public_id: object) -> Event:
+        key, event_id = self._split_id(public_id)
+        event = await self._fetch(key, event_id)
+        if event is None:
+            raise CalendarInputError("Событие не найдено. Найди его заново через get_calendar_events.")
+        if event.recurring:
+            raise CalendarInputError(
+                "Это повторяющееся событие. Перенести или отменить его можно в приложении календаря."
+            )
+        return event
+
+    async def _create(self, arguments: dict) -> dict:
+        key = self._calendar_key(arguments.get("calendar"))
+        start, end = self._interval(arguments, default_minutes=60)
+        title = " ".join(str(arguments.get("title", "")).split())[:200]
+        if not title:
+            raise CalendarInputError("Укажи название события.")
+        event = await self._insert(key, title, start, end) or Event(key, "", title, start, end, False)
+        return {"message": f"Событие создано: {event.label} «{event.title}», {event.when()}.", **event.as_dict()}
+
+    async def _reschedule(self, arguments: dict) -> dict:
+        event = await self._event(arguments.get("event_id"))
+        start, end = self._interval(arguments, default_minutes=self._minutes(event))
+        moved = await self._move(event, start, end) or Event(
+            event.calendar, event.event_id, event.title, start, end, False
+        )
+        return {"message": f"Событие перенесено: {moved.label} «{moved.title}», {moved.when()}.", **moved.as_dict()}
+
+    async def _cancel(self, arguments: dict) -> dict:
+        event = await self._event(arguments.get("event_id"))
+        await self._remove(event)
+        return {"message": f"Событие отменено: {event.label} «{event.title}», {event.when()}."}
+
+
+class GoogleCalendarTools(CalendarTools):
+    """Два Google-календаря через сервисный аккаунт и Calendar API v3."""
+
+    missing_message = "Укажите хотя бы один ID календаря (GOOGLE_CALENDAR_WORK_ID / GOOGLE_CALENDAR_FAMILY_ID)."
+
+    def __init__(
+        self,
+        account: Mapping[str, str],
+        calendars: Mapping[str, str],
+        http: HTTPClient,
+        *,
+        now: Callable[[], datetime] | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        super().__init__(calendars, now=now)
+        self._http = http
+        self._tokens = ServiceAccountTokens(
+            account, http, clock or (lambda: self._now().timestamp())
+        )
+
+    @classmethod
+    def from_settings(cls, values: Mapping[str, str], http: HTTPClient) -> "GoogleCalendarTools":
+        account = load_service_account(values.get("GOOGLE_SERVICE_ACCOUNT_JSON", ""))
+        return cls(account, {
+            "work": values.get("GOOGLE_CALENDAR_WORK_ID", "").strip(),
+            "family": values.get("GOOGLE_CALENDAR_FAMILY_ID", "").strip(),
+        }, http)
+
     async def _list(self, key: str, start: datetime, end: datetime) -> list[Event]:
         payload = await self._api("GET", f"/calendars/{quote(self.calendars[key], safe='')}/events", params={
             "timeMin": start.isoformat(), "timeMax": end.isoformat(),
@@ -433,49 +529,12 @@ class GoogleCalendarTools:
         title = " ".join(str(raw.get("summary") or "(без названия)").split())[:200]
         return Event(key, str(raw.get("id", "")), title, begin, finish, all_day)
 
-    # Запись -----------------------------------------------------------------
-
-    def _calendar_key(self, value: object) -> str:
-        if value not in self.calendars:
-            raise CalendarInputError("Выбери календарь: work (рабочий) или family (семейный).")
-        return str(value)
-
-    def _interval(self, arguments: dict, *, default_minutes: int) -> tuple[datetime, datetime]:
-        try:
-            day = date.fromisoformat(arguments["date"])
-            hours, minutes = map(int, arguments["start_time"].split(":"))
-            start = datetime.combine(day, time(hours, minutes), TZ)
-        except (KeyError, ValueError, AttributeError):
-            raise CalendarInputError("Укажи дату YYYY-MM-DD и время начала HH:MM.") from None
-        if start < self._now() - timedelta(minutes=5):
-            raise CalendarInputError(
-                f"Время {_day(start)} {start:%H:%M} уже прошло. Уточни у пользователя дату."
-            )
-        duration = int(arguments.get("duration_minutes") or default_minutes)
-        return start, start + timedelta(minutes=duration)
-
-    @staticmethod
-    def _minutes(event: Event) -> int:
-        return max(5, int((event.end - event.start).total_seconds() // 60)) if not event.all_day else 60
-
-    def _split_id(self, public_id: object) -> tuple[str, str]:
-        if not isinstance(public_id, str) or not re.fullmatch(EVENT_ID_RE, public_id):
-            raise CalendarInputError("Неверный event_id. Найди событие через get_calendar_events.")
-        key, event_id = public_id.split(":", 1)
-        if key not in self.calendars:
-            raise CalendarInputError("Этот календарь не подключён.")
-        return key, event_id
-
     def _event_path(self, key: str, event_id: str) -> str:
         return f"/calendars/{quote(self.calendars[key], safe='')}/events/{quote(event_id, safe='')}"
 
-    async def _event(self, public_id: object) -> Event:
-        key, event_id = self._split_id(public_id)
+    async def _fetch(self, key: str, event_id: str) -> Event | None:
         payload = await self._api("GET", self._event_path(key, event_id), missing_ok=True)
-        event = self._parse(key, payload) if payload is not None else None
-        if event is None:
-            raise CalendarInputError("Событие не найдено. Найди его заново через get_calendar_events.")
-        return event
+        return self._parse(key, payload) if payload is not None else None
 
     @staticmethod
     def _time_body(start: datetime, end: datetime) -> dict:
@@ -484,34 +543,21 @@ class GoogleCalendarTools:
             "end": {"dateTime": end.isoformat(), "timeZone": "Asia/Yakutsk"},
         }
 
-    async def _create(self, arguments: dict) -> dict:
-        key = self._calendar_key(arguments.get("calendar"))
-        start, end = self._interval(arguments, default_minutes=60)
-        title = " ".join(str(arguments.get("title", "")).split())[:200]
-        if not title:
-            raise CalendarInputError("Укажи название события.")
+    async def _insert(self, key: str, title: str, start: datetime, end: datetime) -> Event | None:
         payload = await self._api(
             "POST", f"/calendars/{quote(self.calendars[key], safe='')}/events",
             json={"summary": title, **self._time_body(start, end)},
         )
-        event = self._parse(key, payload) or Event(key, "", title, start, end, False)
-        return {"message": f"Событие создано: {event.label} «{event.title}», {event.when()}.", **event.as_dict()}
+        return self._parse(key, payload)
 
-    async def _reschedule(self, arguments: dict) -> dict:
-        event = await self._event(arguments.get("event_id"))
-        start, end = self._interval(arguments, default_minutes=self._minutes(event))
+    async def _move(self, event: Event, start: datetime, end: datetime) -> Event | None:
         payload = await self._api(
             "PATCH", self._event_path(event.calendar, event.event_id), json=self._time_body(start, end)
         )
-        moved = self._parse(event.calendar, payload) or Event(
-            event.calendar, event.event_id, event.title, start, end, False
-        )
-        return {"message": f"Событие перенесено: {moved.label} «{moved.title}», {moved.when()}.", **moved.as_dict()}
+        return self._parse(event.calendar, payload)
 
-    async def _cancel(self, arguments: dict) -> dict:
-        event = await self._event(arguments.get("event_id"))
+    async def _remove(self, event: Event) -> None:
         await self._api("DELETE", self._event_path(event.calendar, event.event_id), missing_ok=True)
-        return {"message": f"Событие отменено: {event.label} «{event.title}», {event.when()}."}
 
     # HTTP -------------------------------------------------------------------
 

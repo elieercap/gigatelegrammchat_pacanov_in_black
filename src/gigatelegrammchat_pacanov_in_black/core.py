@@ -50,6 +50,7 @@ from .site.settings import (
     validate_settings,
 )
 from .usage import ActivityEvent
+from .yandex_calendar import YandexCalendarTools
 
 app_logger = logging.getLogger(__package__)
 logger = app_logger.getChild("core")
@@ -184,7 +185,7 @@ class CoreRuntime:
     def configure_personal_tools(
         self, values: dict[str, str], calendar: object | None, owner_id: int | None
     ) -> tuple[object | None, UnreadMailTools | None, int | None, bool, int | None]:
-        """Google-календари, почта и правило доступа к ним."""
+        """Календари (Google или Яндекс), почта и правило доступа к ним."""
         demo_access = values.get("ASSISTANT_DEMO_ACCESS", "").strip().lower() in {"1", "true", "yes", "on"}
         owner_text = values.get("ASSISTANT_OWNER_ID", "").strip()
         assistant_owner_id = None
@@ -200,6 +201,15 @@ class CoreRuntime:
                 logger.info("Google-календари подключены: %s.", ", ".join(calendar.calendars))
             except ValueError as exc:
                 logger.warning("Google-календари выключены. %s", exc)
+        if any(values.get(name) for name in ("YANDEX_CALDAV_USER", "YANDEX_CALDAV_PASSWORD")):
+            if calendar is not None:
+                logger.warning("Яндекс Календарь не используется: уже подключён другой календарь.")
+            else:
+                try:
+                    calendar = YandexCalendarTools.from_settings(values, self.model_client)
+                    logger.info("Яндекс Календарь подключён: %s.", calendar.names)
+                except ValueError as exc:
+                    logger.warning("Яндекс Календарь выключен. %s", exc)
         mail = None
         gmail_owner_id = None
         if any(values.get(name) for name in GMAIL_FIELDS):
