@@ -30,6 +30,7 @@ from .gmail import GMAIL_FIELDS, GmailMailTools
 from .google_calendar import GoogleCalendarTools
 from .mail_imap import ImapMailTools
 from .mail_tools import UnreadMailTools
+from .miniapp import CSP as MINIAPP_CSP, create_miniapp_router, is_miniapp_path
 from .repository import SQLiteRepository
 from .site import create_router
 from .site.deployment import environment_status
@@ -72,6 +73,8 @@ class CoreRuntime:
         self.test_chats = TestChats(self.repository, lambda: self.conversation)
         self.alarm_store = AlarmStore(self.repository)
         self.notifier: TelegramNotifier | None = None
+        # Токен Telegram нужен ядру для проверки подписи initData мини-приложения.
+        self.telegram_token = ""
         self.scheduler = Scheduler(self.alarm_store, self.scheduler_context)
         self.user_locks = tuple(asyncio.Lock() for _ in range(64))
         self.settings_lock = asyncio.Lock()
@@ -171,6 +174,7 @@ class CoreRuntime:
         )
         self.active_model = config.chat_model
         bot_token = values.get("BOT_TOKEN", "").strip()
+        self.telegram_token = bot_token if self.telegram_enabled else ""
         self.notifier = (
             TelegramNotifier(bot_token, self.model_client) if self.telegram_enabled and bot_token else None
         )
@@ -226,7 +230,13 @@ class CoreRuntime:
             return {"status": "unavailable"}
 
     async def start_bot(self, values: dict[str, str]) -> None:
-        await self.bot.restart(bot_environment(values["BOT_TOKEN"], self.bot_url, self.bot_token))
+        environment = bot_environment(values["BOT_TOKEN"], self.bot_url, self.bot_token)
+        webapp_url = values.get("WEBAPP_URL", "").strip()
+        if webapp_url.startswith("https://"):
+            environment["WEBAPP_URL"] = webapp_url
+        elif webapp_url:
+            logger.warning("WEBAPP_URL должен начинаться с https:// — кнопка мини-приложения выключена.")
+        await self.bot.restart(environment)
 
     async def status(self) -> dict:
         return self.status_data(await asyncio.to_thread(read_settings, self.env_path))
@@ -306,6 +316,9 @@ def create_app(
     )
     if runtime.telegram_enabled:
         app.include_router(create_assistant_router(runtime.bot_token, lambda: runtime.conversation))
+        app.include_router(create_miniapp_router(
+            lambda: runtime.telegram_token, lambda: runtime.conversation, runtime.alarm_store
+        ))
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, _error: RequestValidationError) -> JSONResponse:
@@ -320,7 +333,8 @@ def create_app(
     async def response_headers(request: Request, call_next):
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
-        response.headers["Content-Security-Policy"] = (
+        # Мини-приложению нужны скрипт telegram.org и показ во фрейме Telegram Web; админке — нет.
+        response.headers["Content-Security-Policy"] = MINIAPP_CSP if is_miniapp_path(request.url.path) else (
             "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
         )
         response.headers["X-Content-Type-Options"] = "nosniff"

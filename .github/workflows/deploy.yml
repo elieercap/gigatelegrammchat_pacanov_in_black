@@ -214,6 +214,8 @@ jobs:
           GMAIL_OAUTH_CLIENT_ID: ${{ vars.GMAIL_OAUTH_CLIENT_ID }}
           GMAIL_OAUTH_CLIENT_SECRET: ${{ secrets.GMAIL_OAUTH_CLIENT_SECRET }}
           GMAIL_OAUTH_REFRESH_TOKEN: ${{ secrets.GMAIL_OAUTH_REFRESH_TOKEN }}
+          WEBAPP_URL: ${{ vars.WEBAPP_URL }}
+          SITE_PORT: ${{ vars.SITE_PORT }}
         run: |
           for name in DEPLOY_SSH_KEY DEPLOY_HOST DEPLOY_KNOWN_HOSTS DEPLOY_USER; do
             if [[ -z "${!name}" ]]; then
@@ -270,12 +272,17 @@ jobs:
                        "GOOGLE_CALENDAR_FAMILY_ID", "MAIL_IMAP_HOST", "MAIL_IMAP_PORT",
                        "MAIL_IMAP_USER", "MAIL_IMAP_PASSWORD", "GMAIL_OAUTH_CLIENT_ID",
                        "GMAIL_OAUTH_CLIENT_SECRET", "GMAIL_OAUTH_REFRESH_TOKEN",
+                       "WEBAPP_URL", "SITE_PORT",
                        *(("BOT_TOKEN",) if telegram_enabled else ())):
               value = os.environ[name]
               if any(ord(char) < 32 for char in value):
                   sys.exit(f"::error::{name} должен содержать одну строку без управляющих символов.")
               if name == "SITE_ADMIN_PASSWORD" and any(not 32 <= ord(char) <= 126 for char in value):
                   sys.exit("::error::SITE_ADMIN_PASSWORD должен содержать только печатные символы ASCII.")
+              if name == "SITE_PORT" and value and not (value.isdigit() and 1024 <= int(value) <= 65535):
+                  sys.exit("::error::SITE_PORT должен быть числом от 1024 до 65535.")
+              if name == "WEBAPP_URL" and value and not value.startswith("https://"):
+                  sys.exit("::error::WEBAPP_URL должен начинаться с https://.")
               if value.strip():
                   values[name] = value
               elif name in required_secrets:
@@ -304,7 +311,12 @@ jobs:
           chmod 600 "$stage/.env"
 
           image=$(cat "$stage/image.txt")
-          printf 'GIGABOT_IMAGE=%s\nSITE_PORT=0\n' "$image" > "$stage/.env.image"
+          # Постоянный порт на хосте (SITE_PORT из .env) нужен прокси мини-приложения; без него — случайный.
+          if grep -q '^SITE_PORT=' "$stage/.env"; then
+            printf 'GIGABOT_IMAGE=%s\n' "$image" > "$stage/.env.image"
+          else
+            printf 'GIGABOT_IMAGE=%s\nSITE_PORT=0\n' "$image" > "$stage/.env.image"
+          fi
           mkdir "$stage/docker"
           printf '{"auths":{"ghcr.io":{}}}\n' > "$stage/docker/config.json"
           docker --config "$stage/docker" login ghcr.io \
