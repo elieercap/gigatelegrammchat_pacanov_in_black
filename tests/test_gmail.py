@@ -6,19 +6,37 @@ from contextlib import chdir, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, TestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs
 
 import httpx
 from dotenv import dotenv_values
 
 from gigatelegrammchat_pacanov_in_black import gmail_setup
+from gigatelegrammchat_pacanov_in_black.assistant import AssistantService
 from gigatelegrammchat_pacanov_in_black.gmail import READ_SCOPE, GmailMailTools
 from gigatelegrammchat_pacanov_in_black.mail_tools import MailError
 from gigatelegrammchat_pacanov_in_black.site.settings import GMAIL_FIELDS, bot_environment
 
 
 class GmailTests(IsolatedAsyncioTestCase):
+    async def test_mail_list_skips_model_and_importance_uses_only_mail_snippets(self) -> None:
+        mail = GmailMailTools(AsyncMock(), "web-id", "web-secret", "refresh")
+        emails = [{"from": "Команда", "subject": "Расписание", "date": "чт 01.01 09:00", "snippet": "Срок сегодня"}]
+        data = {"unread_total": 5, "shown": 1, "emails": emails, "unread_total_is_estimate": True}
+        backend = AsyncMock()
+        backend.complete.return_value = "Важное письмо от команды о расписании."
+        assistant = AssistantService(backend, mail=mail)
+        with patch.object(mail, "_fetch_unread", AsyncMock(return_value=data)) as fetch:
+            basic = await assistant.unread_mail(5)
+            backend.complete.assert_not_awaited()
+            self.assertIn("около 5", basic)
+            self.assertIn("Срок сегодня", basic)
+            result = await assistant.unread_mail(10, important=True)
+        self.assertEqual([call.args for call in fetch.await_args_list], [(5,), (10,)])
+        self.assertEqual(result, backend.complete.return_value)
+        self.assertEqual(json.loads(backend.complete.await_args.args[1]), emails)
+
     async def test_unread_inbox_returns_only_summary_and_does_not_change_messages(self) -> None:
         def google(request: httpx.Request) -> httpx.Response:
             if request.url.host == "oauth2.googleapis.com":

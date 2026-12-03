@@ -22,6 +22,21 @@ class MailError(MCPError):
     """Не удалось прочитать почту."""
 
 
+def format_unread(data: dict) -> str:
+    if not data["unread_total"]:
+        return "Непрочитанных писем нет."
+    estimate = "около " if data.get("unread_total_is_estimate") else ""
+    heading = f"Непрочитанных писем — {estimate}{data['unread_total']}."
+    if not data["emails"]:
+        return f"{heading} Список изменился. Нажми «Обновить»."
+    lines = [f"{heading} Показано {data['shown']}."]
+    for item in data["emails"]:
+        date = f" · {item['date']}" if item["date"] else ""
+        description = f"\n{item['snippet']}" if item["snippet"] else ""
+        lines.append(f"{item['subject']}\n{item['from']}{date}{description}")
+    return "\n\n".join(lines)
+
+
 class UnreadMailTools(ABC):
     prompt = PROMPT
 

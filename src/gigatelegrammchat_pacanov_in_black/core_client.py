@@ -149,6 +149,18 @@ class CoreClient:
         data = await self._request_data({"action": "admin_status", "user_id": user_id, "chat_id": chat_id})
         return data["result"]
 
+    async def unread_mail(self, user_id: int, chat_id: int, limit: int, *, important: bool = False) -> str:
+        try:
+            result, _ = await self._request({
+                "action": "unread_mail", "user_id": user_id, "chat_id": chat_id, "limit": limit,
+                "important": important,
+            })
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in (403, 502, 503, 504):
+                raise CoreActionError(exc.response.json()["detail"]) from exc
+            raise
+        return result
+
     async def personal_list(
         self,
         kind: ListKind,
@@ -191,7 +203,7 @@ class CoreClient:
                 raise TypeError("Некорректный ответ ядра")
         return data
 
-    async def _request(self, payload: dict[str, str | int]) -> tuple[str, str | None]:
+    async def _request(self, payload: dict[str, str | int | bool]) -> tuple[str, str | None]:
         return self._read_answer(await self._request_data(payload))
 
     @staticmethod

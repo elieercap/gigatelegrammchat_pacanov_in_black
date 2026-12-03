@@ -21,6 +21,7 @@ from .agent_protocol import (
 from .backends import IncompleteTranscription, OCRUnavailable
 from .conversation import ConversationService, TelegramAccessDenied
 from .list_service import ListInputError
+from .mail_tools import DEFAULT_LIMIT, MAX_LIMIT
 
 logger = logging.getLogger(__name__)
 ASSISTANT_PATH = "/api/assistant"
@@ -94,6 +95,12 @@ class AdminStatusRequest(UserRequest):
     action: Literal["admin_status"]
 
 
+class MailRequest(UserRequest):
+    action: Literal["unread_mail"]
+    limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=MAX_LIMIT, strict=True)
+    important: bool = Field(default=False, strict=True)
+
+
 class ListRequest(UserRequest):
     action: Literal["todo", "shopping"]
     operation: ListOperation
@@ -113,7 +120,7 @@ class ListRequest(UserRequest):
 Action = (
     AnswerRequest | PhotoRequest | TranscribeRequest | ConfirmationRequest | DeleteDataRequest
     | GetSettingsRequest | SetSettingsRequest | AdminStatusRequest | ListRequest | ReplyChoiceRequest
-    | ResetContextRequest
+    | ResetContextRequest | MailRequest
 )
 AgentRequest = AnswerRequest | PhotoRequest | ReplyChoiceRequest
 AssistantRequest = TypeAdapter(Annotated[Action, Field(discriminator="action")])
@@ -189,6 +196,10 @@ async def perform_action(
                 return await service.user_settings(payload.user_id, payload.chat_id, show_transcript)
             elif isinstance(payload, AdminStatusRequest):
                 result = await service.admin_status(payload.user_id, payload.chat_id)
+            elif isinstance(payload, MailRequest):
+                result = await service.unread_mail(
+                    payload.user_id, payload.chat_id, payload.limit, important=payload.important,
+                )
             elif isinstance(payload, ListRequest):
                 return await service.personal_list(
                     payload.action, payload.user_id, payload.chat_id, payload.operation,

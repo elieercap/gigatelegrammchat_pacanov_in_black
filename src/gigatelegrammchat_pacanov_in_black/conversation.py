@@ -63,6 +63,17 @@ class ConversationService:
         """Календари и почта владельца: только владельцу или всем в демо-режиме."""
         return self.demo_access or (self.owner_id is not None and user_id == self.owner_id)
 
+    def has_mail_access(self, user_id: int) -> bool:
+        if self.gmail_owner_id is not None:
+            return user_id == self.gmail_owner_id
+        return self.has_personal_access(user_id)
+
+    async def unread_mail(self, user_id: int, chat_id: int, limit: int, *, important: bool = False) -> str:
+        if chat_id != user_id or not self.has_mail_access(user_id):
+            raise TelegramAccessDenied("Почта доступна только пользователям с доступом в личном чате.")
+        result = await self.assistant.unread_mail(limit, important=important)
+        return check_answer(result) if important else result
+
     def user_tools(self, user_id: int) -> UserListTools | UserToolset:
         """Списки пользователя, а при подключённом планировщике ещё и будильники."""
         lists = UserListTools(self.lists, user_id)
@@ -138,7 +149,7 @@ class ConversationService:
                 logger.warning("Не удалось свернуть ранний контекст личного чата.")
         history = _recent_history(context.recent)
         allow_calendar = self.has_personal_access(user_id)
-        mail_access = {} if self.gmail_owner_id is None else {"allow_mail": user_id == self.gmail_owner_id}
+        mail_access = {} if self.gmail_owner_id is None else {"allow_mail": self.has_mail_access(user_id)}
         result, proposal = await self.assistant.respond(
             text, lists=self.user_tools(user_id), allow_calendar=allow_calendar,
             history=history, memory=memory, progress=progress, **mail_access,

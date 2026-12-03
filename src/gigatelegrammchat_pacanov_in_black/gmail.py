@@ -116,4 +116,3 @@ class GmailMailTools(UnreadMailTools):
         response.raise_for_status()
         message = response.json()
         return message if {"INBOX", "UNREAD"}.issubset(message.get("labelIds", [])) else None
-
