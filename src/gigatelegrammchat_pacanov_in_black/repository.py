@@ -176,23 +176,23 @@ class SQLiteRepository:
             for item_id, title, done in rows
         ], total
 
-    def set_list_item_done(self, kind: ListKind, user_id: int, item_id: int, done: bool) -> bool:
+    def set_list_item_done(self, kind: ListKind, user_id: int, item_id: int, done: bool) -> str | None:
         table = LIST_TABLES[kind]
         with self._connection() as connection:
-            cursor = connection.execute(
-                f"UPDATE {table} SET done = ? WHERE id = ? AND user_id = ?",
+            row = connection.execute(
+                f"UPDATE {table} SET done = ? WHERE id = ? AND user_id = ? RETURNING title",
                 (int(done), item_id, self._user_scope(user_id)),
-            )
-            return cursor.rowcount > 0
+            ).fetchone()
+            return self._decrypt(row[0])["title"] if row else None
 
-    def delete_list_item(self, kind: ListKind, user_id: int, item_id: int) -> bool:
+    def delete_list_item(self, kind: ListKind, user_id: int, item_id: int) -> str | None:
         table = LIST_TABLES[kind]
         with self._connection() as connection:
-            cursor = connection.execute(
-                f"DELETE FROM {table} WHERE id = ? AND user_id = ?",
+            row = connection.execute(
+                f"DELETE FROM {table} WHERE id = ? AND user_id = ? RETURNING title",
                 (item_id, self._user_scope(user_id)),
-            )
-            return cursor.rowcount > 0
+            ).fetchone()
+            return self._decrypt(row[0])["title"] if row else None
 
     def _load_key(self) -> bytes:
         if self._configured_key:

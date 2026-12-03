@@ -45,6 +45,7 @@ class ListChange:
     message: str
     ok: bool
     item_id: int | None = None
+    title: str | None = None
 
 
 class ListService:
@@ -78,17 +79,17 @@ class ListService:
         messages = CHANGE_MESSAGES[kind]
         if operation == "add":
             (item_id,) = await self.add(kind, user_id, [title])
-            return ListChange(messages[operation], True, item_id)
+            return ListChange(messages[operation], True, item_id, " ".join(title.split()))
         if operation in ("complete", "reopen"):
-            found = await asyncio.to_thread(
+            stored_title = await asyncio.to_thread(
                 self.repository.set_list_item_done, kind, user_id, item_id, operation == "complete"
             )
         elif operation == "delete":
-            found = await asyncio.to_thread(self.repository.delete_list_item, kind, user_id, item_id)
+            stored_title = await asyncio.to_thread(self.repository.delete_list_item, kind, user_id, item_id)
         else:
             raise ListInputError("Выбери действие со списком.")
-        if found:
-            return ListChange(messages[operation], True, item_id)
+        if stored_title is not None:
+            return ListChange(messages[operation], True, item_id, stored_title)
         return ListChange(messages["missing"], False)
 
 
@@ -150,13 +151,22 @@ class UserListTools:
         read, write = _STAGES[kind]
         return read if operation == "list" else write
 
-    async def call(self, name: str, arguments: dict) -> tuple[str, str | None]:
+    async def call(self, name: str, arguments: dict) -> tuple[str, str]:
         kind, operation, _ = _LIST_TOOLS[name]
         if operation == "list":
             page = await self._service.list(
                 kind, self._user_id, int(arguments.get("page", 1)), query=arguments.get("query", "")
             )
-            return json.dumps(asdict(page), ensure_ascii=False), None
+            lines = [LIST_NAMES[kind]]
+            if page.items:
+                lines.extend(
+                    f"{'✅' if item.done else '▫️'} {item.title} (#{item.id})" for item in page.items
+                )
+            else:
+                lines.append("Подходящих позиций нет.")
+            if page.pages > 1:
+                lines.append(f"Страница {page.page} из {page.pages}.")
+            return json.dumps(asdict(page), ensure_ascii=False), "\n".join(lines)
         try:
             if operation == "add_many":
                 titles = arguments["titles"]
@@ -175,5 +185,7 @@ class UserListTools:
             )
         except ListInputError as exc:
             change = ListChange(str(exc), False)
-        applied = f"#{change.item_id} · {change.message}" if change.ok else None
-        return json.dumps(asdict(change), ensure_ascii=False), applied
+        report = change.message
+        if change.ok:
+            report += f" {change.title} (#{change.item_id})"
+        return json.dumps(asdict(change), ensure_ascii=False), report

@@ -121,13 +121,14 @@ class AgentIntegrationTests(IsolatedAsyncioTestCase):
                 data = json.loads(messages[-1]["content"])
                 self.assertEqual([item["title"] for item in data["items"]], ["Молоко 2 л"])
                 return tool_call("complete_shopping_item", {"item_id": item_id})
-            return ChatCompletionMessage(role="assistant", content="Отметил молоко купленным.")
+            return ChatCompletionMessage(role="assistant", content="Молоко отменено.")
 
         self.backend.chat.side_effect = chat
         status = SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
         message = SimpleNamespace(answer=AsyncMock(return_value=status))
         async with temporary_progress(message, "Обрабатываю запрос") as progress:
-            await self.core.answer_for_user("Молоко куплено", 101, 101, progress=progress)
+            result, _ = await self.core.answer_for_user("Молоко куплено", 101, 101, progress=progress)
+        self.assertEqual(result, "Покупка отмечена купленной. Молоко 2 л (#1)")
         message.answer.assert_awaited_once()
         labels = [call.args[0] for call in status.edit_text.await_args_list]
         self.assertIn("⏳ Ищу в списке покупок", labels)
@@ -148,7 +149,7 @@ class AgentIntegrationTests(IsolatedAsyncioTestCase):
         await on_voice(message, self.core)
         self.backend.transcribe.assert_awaited_once_with(b"OggS")
         self.assertIn("Распознал:", message.answer.await_args_list[1].args[0])
-        self.assertEqual(message.answer.await_args_list[-1].args[0], "Добавил задачу.")
+        self.assertEqual(message.answer.await_args_list[-1].args[0], "Задача добавлена. Позвонить маме (#1)")
         status.delete.assert_awaited_once()
 
     async def test_progress_is_removed_even_when_work_raises(self) -> None:

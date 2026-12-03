@@ -145,7 +145,7 @@ class TodoEndpointTests(IsolatedAsyncioTestCase):
             "answer", user_id=self.owner_id, chat_id=self.owner_id,
             text="Добавь в список дел оплатить интернет",
         )
-        self.assertEqual(reply.json(), {"result": "Задача добавлена."})
+        self.assertEqual(reply.json(), {"result": "Задача добавлена. Оплатить интернет (#1)"})
         own_list = (await self.post_todo("list", self.owner_id)).json()
         self.assertEqual([item["title"] for item in own_list["items"]], ["Оплатить интернет"])
         self.assertFalse((await self.post_todo("list", self.other_id)).json()["items"])
