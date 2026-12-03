@@ -53,9 +53,15 @@ class CoreClient:
             trust_env=False,
         )
 
-    async def answer(self, text: str) -> str:
-        result, _ = await self._request({"action": "answer", "text": text})
+    async def answer(self, text: str, user_id: int | None = None, chat_id: int | None = None) -> str:
+        payload: dict[str, str | int] = {"action": "answer", "text": text}
+        if user_id is not None and chat_id is not None:
+            payload.update(user_id=user_id, chat_id=chat_id)
+        result, _ = await self._request(payload)
         return result
+
+    async def register(self, user_id: int, chat_id: int) -> None:
+        await self._request({"action": "start", "user_id": user_id, "chat_id": chat_id})
 
     async def answer_for_user(
         self, text: str, user_id: int, chat_id: int, *, progress: ShowProgress
@@ -109,11 +115,12 @@ class CoreClient:
         })
         return result
 
-    async def transcribe(self, audio: bytes) -> str:
+    async def transcribe(self, audio: bytes, user_id: int | None = None) -> str:
+        payload: dict[str, str | int] = {"action": "transcribe", "audio": b64encode(audio).decode("ascii")}
+        if user_id is not None:
+            payload["user_id"] = user_id
         try:
-            result, _ = await self._request(
-                {"action": "transcribe", "audio": b64encode(audio).decode("ascii")}
-            )
+            result, _ = await self._request(payload)
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 422:
                 raise CoreActionError(exc.response.json()["detail"]) from exc

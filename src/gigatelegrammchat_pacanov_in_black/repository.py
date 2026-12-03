@@ -8,6 +8,7 @@ from base64 import urlsafe_b64decode
 from collections.abc import Iterator
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from tempfile import mkstemp
 from time import time
@@ -15,6 +16,10 @@ from time import time
 from cryptography.fernet import Fernet
 
 from .agent_protocol import REPLY_BUTTON_TOOL, ListKind
+from .usage import ActivityEvent
+from .usage_store import (
+    EVENT_RETENTION_SECONDS, REPORT_TZ, append_activity, begin_activity, initialize_usage, usage_report,
+)
 
 MAX_PENDING_CONFIRMATIONS = 100
 COMPLETED_TODO_RETENTION_SECONDS = 24 * 60 * 60
@@ -122,6 +127,7 @@ class SQLiteRepository:
                     payload BLOB NOT NULL
                 );
             """)
+            initialize_usage(connection)
             connection.execute(
                 "INSERT OR IGNORE INTO assistant_metadata (name, value) VALUES ('key_check', ?)",
                 (key_check,),
@@ -293,6 +299,41 @@ class SQLiteRepository:
     def _decrypt(self, value: bytes) -> dict:
         return json.loads(self._cipher.decrypt(value))
 
+    def begin_activity(self, source: str, user_id: int, at: float) -> float:
+        scope = self._user_scope(user_id)
+        telegram_id = self._encrypt({"telegram_id": str(user_id)})
+        with self._connection() as connection:
+            return begin_activity(connection, scope, telegram_id, source, at)
+
+    def record_activity(
+        self, event: ActivityEvent, details: list[ActivityEvent] | None = None,
+        subject_version: float | None = None,
+    ) -> None:
+        if event.user_id is not None:
+            scope = self._user_scope(event.user_id)
+            telegram_id = self._encrypt({"telegram_id": str(event.user_id)})
+        else:
+            scope = "" if event.source in ("telegram", "admin_test") and event.action != "delete_data" else None
+            telegram_id = None
+        with self._connection() as connection:
+            append_activity(connection, event, details or [], scope, telegram_id, subject_version)
+
+    def usage_report(self, *, offset: int = 0, limit: int = 25, user_query: str = "", days: int = 7) -> dict:
+        if days not in (7, 30):
+            raise ValueError("Период отчёта должен составлять 7 или 30 дней.")
+        today = datetime.fromtimestamp(time(), REPORT_TZ).date()
+        query = user_query.strip()
+        scope = None
+        if query:
+            scope = self._user_scope(int(query)) if query.isascii() and query.isdecimal() and len(query) <= 20 else "_"
+        with self._connection() as connection:
+            connection.execute("BEGIN")
+            return usage_report(
+                connection, lambda payload: self._decrypt(payload)["telegram_id"],
+                offset=max(0, offset), limit=max(1, min(100, limit)), user_scope=scope,
+                today=today, days=days,
+            )
+
     def append_exchange(
         self, user_id: int, chat_id: int, user_message: str, assistant_message: str, now: float
     ) -> None:
@@ -410,6 +451,7 @@ class SQLiteRepository:
                 "DELETE FROM todo_list WHERE done = 1 AND completed_at <= ?",
                 (now - COMPLETED_TODO_RETENTION_SECONDS,),
             )
+            connection.execute("DELETE FROM activity_events WHERE at < ?", (now - EVENT_RETENTION_SECONDS,))
 
     def history(self, user_id: int, chat_id: int, limit: int) -> list[dict]:
         if limit <= 0:
@@ -445,7 +487,9 @@ class SQLiteRepository:
 
     def delete_user(self, user_id: int) -> None:
         with self._connection() as connection:
-            connection.execute("DELETE FROM users WHERE id = ?", (self._user_scope(user_id),))
+            scope = self._user_scope(user_id)
+            connection.execute("DELETE FROM users WHERE id = ?", (scope,))
+            connection.execute("DELETE FROM usage_subjects WHERE id = ?", (scope,))
 
     def store_confirmation(
         self,

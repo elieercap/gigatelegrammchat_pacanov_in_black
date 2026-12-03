@@ -26,6 +26,7 @@ from .guardrails import SCOPE_PROMPT
 from .calendar_mcp import CALENDAR_TOOLS, CALENDAR_WRITE_TOOLS, CalendarMCP, MCPError
 from .list_service import UserListTools
 from .mail_tools import MailError, UnreadMailTools, format_unread
+from .usage import record_tool_call
 
 TZ = ZoneInfo("Asia/Yakutsk")
 WEEKDAYS = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
@@ -159,10 +160,13 @@ class AssistantService:
     async def unread_mail(self, limit: int, *, important: bool = False) -> str:
         if self._mail is None:
             return "Почта ещё не подключена. Для подключения обратись к администратору бота."
+        tool = "get_unread_emails"
         try:
-            result = await self._mail.call_tool("get_unread_emails", {"limit": limit})
+            result = await self._mail.call_tool(tool, {"limit": limit})
         except MailError as exc:
+            record_tool_call(tool, status="error")
             return str(exc)
+        record_tool_call(tool)
         data = result["structuredContent"]
         if not important or not data["emails"]:
             return format_unread(data)
@@ -306,6 +310,7 @@ class AssistantService:
                         name = call.function.name
                         if owners[name] == "calendar" and name in CALENDAR_WRITE_TOOLS:
                             ready, preview = await self._prepare_change(name, arguments, deadline)
+                            record_tool_call(name, status="pending" if ready else "error")
                             if ready:
                                 if changes:
                                     preview = f"{list_report()}\n\n{preview}"
@@ -321,6 +326,7 @@ class AssistantService:
                                         self._mail, name, arguments, "Не удалось получить письма."
                                     )
                             except TimeoutError:
+                                record_tool_call(name, status="error")
                                 if changes:
                                     return list_report(), None
                                 raise
@@ -331,6 +337,7 @@ class AssistantService:
                                 async with asyncio.timeout_at(deadline):
                                     result = await self._read_calendar(name, arguments)
                             except TimeoutError:
+                                record_tool_call(name, status="error")
                                 if changes:
                                     return list_report(), None
                                 raise
@@ -340,6 +347,7 @@ class AssistantService:
                                 if progress is not None:
                                     progress(Stage.REPLY_OPTIONS)
                                 result = "Кнопки подготовлены. Пользователь ещё не выбрал вариант."
+                                record_tool_call(name)
                             else:
                                 result = "Для кнопок нужны разные непустые варианты и текст ответа."
                         elif lists is not None:
@@ -349,7 +357,10 @@ class AssistantService:
                             try:
                                 result, report = await lists.call(name, arguments)
                             except SQLiteError:
+                                record_tool_call(name, status="error")
                                 result = report = "Не удалось выполнить операцию со списком."
+                            else:
+                                record_tool_call(name)
                             if stage in (Stage.TODO_WRITE, Stage.SHOPPING_WRITE):
                                 changes.append(report)
                                 views_after_change.clear()
@@ -372,7 +383,10 @@ class AssistantService:
             if call.type == "function" and call.function.name == REPLY_BUTTON_TOOL:
                 arguments = _parse_arguments(call.function.arguments, validator)
                 if arguments is not None:
-                    return _reply_buttons(arguments)
+                    buttons = _reply_buttons(arguments)
+                    if buttons is not None:
+                        record_tool_call(REPLY_BUTTON_TOOL)
+                    return buttons
         return None
 
     async def summarize_memory(self, previous: str, older: list[ChatCompletionMessageParam]) -> str:
@@ -385,9 +399,15 @@ class AssistantService:
     async def execute(self, proposal: CalendarProposal) -> str:
         if self._calendar is None or proposal.name not in CALENDAR_WRITE_TOOLS:
             raise MCPError("Изменение календаря недоступно.")
-        result = await self._calendar.call_tool(proposal.name, proposal.arguments)
+        try:
+            result = await self._calendar.call_tool(proposal.name, proposal.arguments)
+        except (MCPError, asyncio.CancelledError):
+            record_tool_call(proposal.name, status="error")
+            raise
         if result.get("isError"):
+            record_tool_call(proposal.name, status="error")
             raise MCPError("Календарный сервер сообщил об ошибке изменения.")
+        record_tool_call(proposal.name)
         message = CALENDAR_ACTIONS[proposal.name][1]
         if getattr(self._calendar, "trusted_results", False):
             data = result.get("structuredContent")
@@ -414,10 +434,13 @@ class AssistantService:
         try:
             result = await provider.call_tool(name, arguments)
         except MailError as exc:
+            record_tool_call(name, status="error")
             return str(exc)
         except MCPError:
+            record_tool_call(name, status="error")
             return failure
         if result.get("isError"):
+            record_tool_call(name, status="error")
             content = result.get("content") or []
             if getattr(provider, "trusted_results", False) and content and isinstance(content[0], dict):
                 return str(content[0].get("text") or failure)
@@ -435,7 +458,9 @@ class AssistantService:
         try:
             encoded = _display_json(data)
         except (ValueError, RecursionError):
+            record_tool_call(name, status="error")
             return "Календарный сервер вернул некорректные данные."
+        record_tool_call(name)
         if len(encoded) > MAX_TOOL_RESULT_LENGTH:
             return encoded[:MAX_TOOL_RESULT_LENGTH] + "\nРезультат сокращён."
         return encoded

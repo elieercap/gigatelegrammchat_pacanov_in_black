@@ -14,6 +14,7 @@ from time import time
 
 import httpx
 import uvicorn
+from dotenv import dotenv_values
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -22,7 +23,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .alarms import AlarmStore, Scheduler, SchedulerContext, TelegramNotifier
 from .assistant import AssistantService
 from .assistant_router import ASSISTANT_PATH, create_assistant_router
-from .backends import BackendConfig, LLMBackend
+from .backends import BackendConfig, LLMBackend, selected_provider
 from .calendar_mcp import CalendarMCP
 from .conversation import ConversationService
 from .gmail import GMAIL_FIELDS, GmailMailTools
@@ -31,8 +32,10 @@ from .mail_imap import ImapMailTools
 from .mail_tools import UnreadMailTools
 from .repository import SQLiteRepository
 from .site import create_router
+from .site.deployment import environment_status
 from .site.journal import Journal
 from .site.process import BotProcess
+from .site.test_chat import TestChats
 from .site.settings import (
     MODELS,
     SECRETS,
@@ -44,16 +47,20 @@ from .site.settings import (
     read_settings,
     validate_settings,
 )
+from .usage import ActivityEvent
 
 app_logger = logging.getLogger(__package__)
 logger = app_logger.getChild("core")
 
 
 class CoreRuntime:
-    def __init__(self, env_path: Path, database_path: Path | None = None):
+    def __init__(
+        self, env_path: Path, database_path: Path | None = None, *, telegram_enabled: bool = True
+    ):
         self.journal = Journal()
         self.bot = BotProcess(env_path.absolute().parent, self.journal.bot_line)
         self.env_path = env_path.resolve()
+        self.telegram_enabled = telegram_enabled
         self.bot_url = ""
         self.bot_token = secrets.token_urlsafe(32)
         self.instance = secrets.token_hex(8)
@@ -61,6 +68,8 @@ class CoreRuntime:
             database_path or self.env_path.parent / ".data" / "assistant.sqlite3"
         )
         self.conversation: ConversationService | None = None
+        self.active_model: str | None = None
+        self.test_chats = TestChats(self.repository, lambda: self.conversation)
         self.alarm_store = AlarmStore(self.repository)
         self.notifier: TelegramNotifier | None = None
         self.scheduler = Scheduler(self.alarm_store, self.scheduler_context)
@@ -71,6 +80,7 @@ class CoreRuntime:
     async def lifespan(self, _app: FastAPI):
         await asyncio.to_thread(self.repository.initialize)
         await asyncio.to_thread(self.alarm_store.initialize)
+        await asyncio.to_thread(self.test_chats.initialize)
         async with httpx.AsyncClient() as client:
             self.model_client = client
             app_logger.addHandler(self.journal)
@@ -80,13 +90,15 @@ class CoreRuntime:
                 try:
                     values = await asyncio.to_thread(read_settings, self.env_path)
                     self.configure_assistant(values)
-                    validate_settings(values)
-                    await self.start_bot(values)
+                    if self.telegram_enabled:
+                        validate_settings(values)
+                        await self.start_bot(values)
                 except SettingsError as exc:
-                    logger.info("Бот ожидает настройки. %s", exc)
+                    logger.info("Сервис ожидает настройки. %s", exc)
                 except (OSError, ValueError):
-                    logger.exception("Не удалось прочитать настройки или запустить бота")
+                    logger.exception("Не удалось прочитать настройки или запустить сервис.")
                 logger.info("Ядро запущено.")
+                await self.record_admin_event("core_start")
                 yield
             finally:
                 maintenance.cancel()
@@ -116,7 +128,9 @@ class CoreRuntime:
     async def clean_expired_data(self) -> None:
         while True:
             try:
-                await asyncio.to_thread(self.repository.purge_expired_data, time())
+                now = time()
+                await asyncio.to_thread(self.repository.purge_expired_data, now)
+                await asyncio.to_thread(self.test_chats.purge_expired_data, now)
             except SQLiteError:
                 logger.warning("Не удалось очистить истёкшие записи ассистента.")
             await asyncio.sleep(3600)
@@ -155,8 +169,11 @@ class CoreRuntime:
             assistant, self.repository, owner_id, admin_ids=admin_ids, user_locks=self.user_locks,
             demo_access=demo_access, alarms=self.alarm_store, gmail_owner_id=gmail_owner_id,
         )
+        self.active_model = config.chat_model
         bot_token = values.get("BOT_TOKEN", "").strip()
-        self.notifier = TelegramNotifier(bot_token, self.model_client) if bot_token else None
+        self.notifier = (
+            TelegramNotifier(bot_token, self.model_client) if self.telegram_enabled and bot_token else None
+        )
         logger.info("Провайдер модели настроен (%s).", config.provider)
 
     def configure_personal_tools(
@@ -216,7 +233,9 @@ class CoreRuntime:
 
     def status_data(self, values: dict[str, str]) -> dict:
         status, message, pid = self.bot.status()
-        if status == "stopped":
+        if not self.telegram_enabled:
+            status, message, pid = "disabled", "", None
+        elif status == "stopped":
             try:
                 validate_settings(values)
             except SettingsError as exc:
@@ -226,38 +245,76 @@ class CoreRuntime:
             "status": status,
             "message": message,
             "pid": pid,
+            "telegram_enabled": self.telegram_enabled,
+            "assistant_ready": self.conversation is not None,
+            "active_model": self.active_model,
             "settings": {
-                "LLM_PROVIDER": values["LLM_PROVIDER"].lower() or "openrouter",
+                "LLM_PROVIDER": selected_provider(values),
                 **{name: values[name] for name in MODELS},
             },
             "configured": {name: bool(values[name]) for name in SECRETS},
         }
 
+    async def record_admin_event(self, action: str, *, provider: str | None = None) -> None:
+        try:
+            await asyncio.to_thread(
+                self.repository.record_activity, ActivityEvent("system", action, provider=provider)
+            )
+        except SQLiteError:
+            logger.warning("Не удалось записать событие админки.")
+
+    async def save_settings(self, updates: dict[str, str]) -> dict:
+        async with self.settings_lock:
+            token_changed = self.telegram_enabled and bool(updates.get("BOT_TOKEN", "").strip())
+            if not self.telegram_enabled and "BOT_TOKEN" in updates:
+                raise SettingsError("Telegram отключён для этого сервера.")
+            values = await asyncio.to_thread(
+                apply_settings, self.env_path, updates, require_telegram=token_changed
+            )
+            self.configure_assistant(values)
+            await self.record_admin_event("settings_updated", provider=selected_provider(values))
+            if token_changed:
+                await self.start_bot(values)
+            return self.status_data(values)
+
     async def restart_bot(self, updates: dict[str, str]) -> dict:
+        if not self.telegram_enabled:
+            raise SettingsError("Telegram отключён для этого сервера.")
         async with self.settings_lock:
             values = await asyncio.to_thread(apply_settings, self.env_path, updates)
             self.configure_assistant(values)
             logger.info("Настройки обновлены. Перезапуск бота." if updates else "Перезапуск бота.")
             await self.start_bot(values)
+            await self.record_admin_event("telegram_restart")
             return self.status_data(values)
 
 
 def create_app(
-    runtime: CoreRuntime, password: str, restart_core: Callable[[], Awaitable[None]]
+    runtime: CoreRuntime, password: str, restart_core: Callable[[], Awaitable[None]],
+    *, password_configured: bool = True,
 ) -> FastAPI:
     app = FastAPI(lifespan=runtime.lifespan, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
     app.include_router(
         create_router(
             password, runtime.status, runtime.restart_bot, restart_core, runtime.journal.entries,
-            database_status=runtime.database_status,
+            database_status=runtime.database_status, save_settings=runtime.save_settings,
+            usage_report=runtime.repository.usage_report, test_chats=runtime.test_chats,
+            log_restart=lambda: runtime.record_admin_event("core_restart"),
+            environment_status=lambda: environment_status(password_configured=password_configured),
         )
     )
-    app.include_router(create_assistant_router(runtime.bot_token, lambda: runtime.conversation))
+    if runtime.telegram_enabled:
+        app.include_router(create_assistant_router(runtime.bot_token, lambda: runtime.conversation))
 
     @app.exception_handler(RequestValidationError)
-    async def invalid_request(_request: Request, _error: RequestValidationError) -> JSONResponse:
-        return JSONResponse({"detail": "Проверьте формат настроек."}, status_code=422)
+    async def invalid_request(request: Request, _error: RequestValidationError) -> JSONResponse:
+        messages = {
+            "/api/settings": "Проверьте формат настроек.",
+            "/api/usage": "Проверьте Telegram ID и параметры статистики.",
+        }
+        detail = messages.get(request.url.path, "Проверьте данные запроса.")
+        return JSONResponse({"detail": detail}, status_code=422)
 
     @app.middleware("http")
     async def response_headers(request: Request, call_next):
@@ -281,12 +338,19 @@ def main() -> None:
     parser.add_argument("--host", choices=("127.0.0.1", "0.0.0.0"), default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
-    password = os.getenv("SITE_ADMIN_PASSWORD") or secrets.token_urlsafe(24)
+    local_env = dotenv_values(".env", encoding="utf-8")
+    configured_password = os.getenv("SITE_ADMIN_PASSWORD") or local_env.get("SITE_ADMIN_PASSWORD")
+    password = configured_password or secrets.token_urlsafe(24)
     if not password.isascii():
         parser.error("SITE_ADMIN_PASSWORD должен содержать только символы ASCII.")
     logging.basicConfig(level=logging.INFO)
     database_path = os.getenv("DATA_DB_PATH")
-    runtime = CoreRuntime(Path(".env"), Path(database_path) if database_path else None)
+    telegram_enabled = os.getenv("TELEGRAM_ENABLED", local_env.get("TELEGRAM_ENABLED") or "true")
+    runtime = CoreRuntime(
+        Path(os.getenv("SITE_SETTINGS_PATH") or ".env"),
+        Path(database_path) if database_path else None,
+        telegram_enabled=telegram_enabled.strip().lower() not in {"0", "false", "no", "off"},
+    )
     restarting = False
 
     async def restart_core() -> None:
@@ -295,13 +359,13 @@ def main() -> None:
         restarting = True
         server.should_exit = True
 
-    app = create_app(runtime, password, restart_core)
+    app = create_app(runtime, password, restart_core, password_configured=bool(configured_password))
     config = uvicorn.Config(app, host=args.host, port=args.port, timeout_graceful_shutdown=10)
     server = uvicorn.Server(config)
     with config.bind_socket() as listener:
         port = listener.getsockname()[1]
         runtime.bot_url = f"http://127.0.0.1:{port}{ASSISTANT_PATH}"
-        if not os.getenv("SITE_ADMIN_PASSWORD"):
+        if not configured_password:
             print(f"Вход в админку: admin / {password}", flush=True)
         server.run(sockets=[listener])
 

@@ -53,7 +53,7 @@ jobs:
         run: |
           GIGABOT_ENV_FILE=$(mktemp)
           export GIGABOT_ENV_FILE
-          printf 'SITE_ADMIN_PASSWORD=ci-health-check\n' > "$GIGABOT_ENV_FILE"
+          printf 'SITE_ADMIN_PASSWORD=ci-health-check\nTELEGRAM_ENABLED=false\n' > "$GIGABOT_ENV_FILE"
           compose() { docker compose -p gigabot-ci -f compose.yaml "$@"; }
           trap 'compose down >/dev/null 2>&1 || true; rm -- "$GIGABOT_ENV_FILE"' EXIT
           compose up -d --no-build --pull never gigabot
@@ -63,6 +63,8 @@ jobs:
             compose logs --no-color --tail=40 gigabot || true
             exit 1
           fi
+          curl --noproxy '*' -fsS --max-time 3 -u admin:ci-health-check "http://$endpoint/api/status" |
+            jq -e '.core.status == "running" and .telegram_enabled == false and .status == "disabled"'
 
       - name: Тесты (если есть папка tests)
         run: |
@@ -163,6 +165,8 @@ jobs:
       packages: read
     env:
       DEPLOY_DIRECTORY: gigabot-dev
+      DEPLOY_ENVIRONMENT: development
+      TELEGRAM_ENABLED: "false"
     steps:
       - uses: actions/checkout@v6
         with:
@@ -186,10 +190,11 @@ jobs:
           DEPLOY_USER: ${{ vars.DEPLOY_USER }}
           GHCR_USER: ${{ github.actor }}
           GHCR_TOKEN: ${{ github.token }}
+          SITE_ADMIN_PASSWORD: ${{ secrets.SITE_ADMIN_PASSWORD }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           TEAM_KEY: ${{ secrets.TEAM_KEY }}
-          LLM_PROVIDER: ${{ vars.LLM_PROVIDER }}
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || secrets.LLM_PROVIDER }}
           OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL }}
           OPENROUTER_TRANSCRIPTION_MODEL: ${{ vars.OPENROUTER_TRANSCRIPTION_MODEL }}
           GIGACHAT_MODEL: ${{ vars.GIGACHAT_MODEL }}
@@ -232,29 +237,48 @@ jobs:
           import sys
           from pathlib import Path
 
-          provider = os.environ["LLM_PROVIDER"].strip().lower() or "openrouter"
-          providers = {
-              "openrouter": ("OPENROUTER_API_KEY", ("OPENROUTER_MODEL", "OPENROUTER_TRANSCRIPTION_MODEL")),
-              "gigachat": ("TEAM_KEY", ("GIGACHAT_MODEL",)),
-          }
-          if provider not in providers:
+          keys = {"gigachat": "TEAM_KEY", "openrouter": "OPENROUTER_API_KEY"}
+          provider = os.environ["LLM_PROVIDER"].strip().lower()
+          if not provider:
+              provider = "gigachat"
+              if not os.environ["TEAM_KEY"].strip() and os.environ["OPENROUTER_API_KEY"].strip():
+                  provider = "openrouter"
+          if provider not in keys:
               sys.exit("::error::LLM_PROVIDER должен быть openrouter или gigachat.")
 
-          key, models = providers[provider]
-          values = {"LLM_PROVIDER": provider}
-          for name in ("BOT_TOKEN", key, *models, "CALENDAR_MCP_URL",
+          telegram_enabled = os.environ["TELEGRAM_ENABLED"] == "true"
+          required_secrets = {"SITE_ADMIN_PASSWORD"}
+          if telegram_enabled:
+              required_secrets.update(("BOT_TOKEN", keys[provider]))
+          values = {
+              "LLM_PROVIDER": provider,
+              "TELEGRAM_ENABLED": str(telegram_enabled).lower(),
+              "SITE_SETTINGS_PATH": "/home/bot-data/site-settings.env",
+              "GIGABOT_DEPLOYMENT_ENV": os.environ["DEPLOY_ENVIRONMENT"],
+              "GIGABOT_DEPLOYMENT_REF": os.environ["GITHUB_REF_NAME"],
+              "GIGABOT_ACTIONS_URL": (
+                  f'{os.environ["GITHUB_SERVER_URL"]}/{os.environ["GITHUB_REPOSITORY"]}'
+                  f'/actions/runs/{os.environ["GITHUB_RUN_ID"]}'
+              ),
+              "GIGABOT_RUN_ATTEMPT": os.environ["GITHUB_RUN_ATTEMPT"],
+          }
+          for name in ("SITE_ADMIN_PASSWORD", *keys.values(), "GIGACHAT_MODEL",
+                       "OPENROUTER_MODEL", "OPENROUTER_TRANSCRIPTION_MODEL", "CALENDAR_MCP_URL",
                        "CALENDAR_MCP_OWNER_ID", "CALENDAR_MCP_TOKEN", "TELEGRAM_ADMIN_IDS",
                        "ASSISTANT_OWNER_ID", "ASSISTANT_DEMO_ACCESS",
                        "GOOGLE_SERVICE_ACCOUNT_JSON", "GOOGLE_CALENDAR_WORK_ID",
                        "GOOGLE_CALENDAR_FAMILY_ID", "MAIL_IMAP_HOST", "MAIL_IMAP_PORT",
                        "MAIL_IMAP_USER", "MAIL_IMAP_PASSWORD", "GMAIL_OAUTH_CLIENT_ID",
-                       "GMAIL_OAUTH_CLIENT_SECRET", "GMAIL_OAUTH_REFRESH_TOKEN"):
+                       "GMAIL_OAUTH_CLIENT_SECRET", "GMAIL_OAUTH_REFRESH_TOKEN",
+                       *(("BOT_TOKEN",) if telegram_enabled else ())):
               value = os.environ[name]
               if any(ord(char) < 32 for char in value):
                   sys.exit(f"::error::{name} должен содержать одну строку без управляющих символов.")
+              if name == "SITE_ADMIN_PASSWORD" and any(not 32 <= ord(char) <= 126 for char in value):
+                  sys.exit("::error::SITE_ADMIN_PASSWORD должен содержать только печатные символы ASCII.")
               if value.strip():
                   values[name] = value
-              elif name in ("BOT_TOKEN", key):
+              elif name in required_secrets:
                   sys.exit(f"::error::Добавьте секрет {name} в настройки окружения GitHub.")
 
           Path(sys.argv[1]).write_text(
@@ -348,21 +372,26 @@ jobs:
             restore_previous
             exit 1
           fi
-          bot_deadline=$((SECONDS + startup_timeout))
-          while (( SECONDS < bot_deadline )); do
-            if compose logs --no-color gigabot 2>&1 | grep -F 'Run polling for bot' >/dev/null; then
-              compose ps
-              mv -fT -- "$stage/compose.yaml" compose.yaml
-              mv -fT -- "$stage/.env" .env
-              mv -fT -- "$stage/.env.image" .env.image
-              exit 0
-            fi
+          if grep -Fxq 'TELEGRAM_ENABLED="true"' "$stage/.env"; then
+            bot_deadline=$((SECONDS + startup_timeout))
+            while ! compose logs --no-color gigabot 2>&1 | grep -F 'Run polling for bot' >/dev/null; do
+              if (( SECONDS >= bot_deadline )); then
+                echo "Бот не начал опрос Telegram за ${startup_timeout} секунд." >&2
+                diagnose
+                restore_previous
+                exit 1
+              fi
               sleep 1
-          done
-          echo "Бот не начал опрос Telegram за ${startup_timeout} секунд." >&2
-          diagnose
-          restore_previous
-          exit 1
+            done
+          fi
+          compose ps
+          mv -fT -- "$stage/compose.yaml" compose.yaml
+          mv -fT -- "$stage/.env" .env
+          mv -fT -- "$stage/.env.image" .env.image
+          if ! timeout 15 docker compose --env-file .env --env-file .env.image -f compose.yaml \
+            exec -T gigabot python -m gigatelegrammchat_pacanov_in_black.site.deployment >/dev/null 2>&1; then
+            echo '::warning::Приложение запущено, но не удалось записать метаданные деплоя.'
+          fi
           REMOTE
           )
           remote_script="umask 077
@@ -399,6 +428,8 @@ jobs:
       packages: read
     env:
       DEPLOY_DIRECTORY: gigabot
+      DEPLOY_ENVIRONMENT: production
+      TELEGRAM_ENABLED: "true"
     steps:
       - uses: actions/checkout@v6
         with:

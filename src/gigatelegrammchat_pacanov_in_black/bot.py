@@ -195,7 +195,7 @@ async def reply(
     m: Message, text: str, assistant: CoreClient, progress: ShowProgress, *, user_id: int | None = None,
 ) -> None:
     try:
-        if user_id is None and m.from_user is not None:
+        if user_id is None and m.from_user is not None and not m.from_user.is_bot:
             user_id = m.from_user.id
         if m.chat.type == ChatType.PRIVATE and user_id is not None:
             response = await assistant.answer_for_user(
@@ -203,7 +203,7 @@ async def reply(
             )
             await send_answer(m, response.text, keyboard=response_keyboard(response))
         else:
-            await send_answer(m, await assistant.answer(text))
+            await send_answer(m, await assistant.answer(text, user_id, m.chat.id))
     except CoreActionError as exc:
         await m.answer(str(exc))
     except Exception:
@@ -489,7 +489,12 @@ async def on_list_action(query: CallbackQuery, callback_data: TodoAction, assist
 
 
 @dp.message(CommandStart())
-async def cmd_start(m: Message) -> None:
+async def cmd_start(m: Message, assistant: CoreClient) -> None:
+    if m.from_user is not None and not m.from_user.is_bot:
+        try:
+            await assistant.register(m.from_user.id, m.chat.id)
+        except Exception as exc:
+            logger.warning("Не удалось учесть запуск бота: %s", type(exc).__name__)
     keyboard = home_keyboard() if m.chat.type == ChatType.PRIVATE else None
     await m.answer(
         "Привет! Напиши сообщение, отправь голосовое или фото с текстом. Список команд покажет /help.",
@@ -610,7 +615,8 @@ async def on_voice(m: Message, assistant: CoreClient) -> None:
             if data is None:
                 raise ValueError("Telegram не вернул файл голосового сообщения")
             with data:
-                transcript = await assistant.transcribe(data.read())
+                user_id = m.from_user.id if m.from_user is not None and not m.from_user.is_bot else None
+                transcript = await assistant.transcribe(data.read(), user_id)
         except CoreActionError as exc:
             await m.answer(str(exc))
             return

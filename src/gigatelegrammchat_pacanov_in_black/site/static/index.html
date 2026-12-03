@@ -3,115 +3,339 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Управление Harness</title>
+  <title>Админка Harness</title>
   <link rel="stylesheet" href="/assets/site.css">
+  <link rel="stylesheet" href="/assets/dashboard.css">
+  <link rel="stylesheet" href="/assets/test-chat.css">
   <script defer src="/assets/site.js"></script>
+  <script defer src="/assets/dashboard.js"></script>
+  <script defer src="/assets/test-chat.js"></script>
 </head>
-<body class="min-h-screen bg-stone-100 text-stone-950 antialiased">
-  <main class="mx-auto grid max-w-3xl gap-3 px-3 py-5 sm:px-6 sm:py-8">
-    <h1 class="mb-1 text-2xl font-semibold tracking-tight">Управление Harness</h1>
-    <noscript><p class="rounded-md bg-amber-50 p-3 text-sm text-amber-950">Для управления включите JavaScript.</p></noscript>
+<body>
+  <div class="admin-shell">
+    <header class="admin-sidebar">
+      <a class="brand" href="#overview" aria-label="Harness, обзор"><span class="brand-mark" aria-hidden="true">H</span>Harness</a>
+      <nav class="admin-nav" aria-label="Разделы админки">
+        <a href="#overview" aria-current="page"><span class="nav-icon icon-overview" aria-hidden="true"></span>Обзор</a>
+        <a href="#environment"><span class="nav-icon icon-environment" aria-hidden="true"></span>Окружение</a>
+        <a href="#bot"><span class="nav-icon icon-bot" aria-hidden="true"></span>Бот</a>
+        <a href="#users"><span class="nav-icon icon-users" aria-hidden="true"></span>Пользователи</a>
+        <a href="#chats"><span class="nav-icon icon-chats" aria-hidden="true"></span>Чаты</a>
+        <a href="#activity"><span class="nav-icon icon-activity" aria-hidden="true"></span>Журнал</a>
+        <a href="#settings"><span class="nav-icon icon-settings" aria-hidden="true"></span>Настройки</a>
+      </nav>
+      <p class="sidebar-footer"><span id="core-status" class="status-dot" role="status">Проверяем ядро…</span></p>
+    </header>
 
-    <div class="grid gap-3 sm:grid-cols-2">
-      <section aria-labelledby="bot-title" class="card">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <h2 id="bot-title" class="font-semibold">Telegram-бот</h2>
-          <button id="restart" type="button" class="button" aria-label="Перезапустить Telegram-бота" disabled>Перезапустить</button>
-        </div>
-        <p id="bot-status" class="mt-1 text-sm text-stone-600" role="status">Проверяем…</p>
-        <p id="bot-message" class="text-sm text-stone-600" hidden></p>
-        <p id="restart-feedback" class="feedback" role="status"></p>
-      </section>
-      <section aria-labelledby="core-title" class="card">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <h2 id="core-title" class="font-semibold">Ядро</h2>
-          <button id="restart-core" type="button" class="button" aria-label="Перезапустить ядро" disabled>Перезапустить</button>
-        </div>
-        <p id="core-status" class="mt-1 text-sm text-stone-600" role="status">Проверяем…</p>
-        <p id="core-feedback" class="feedback" role="status"></p>
-      </section>
-    </div>
-
-    <section aria-labelledby="database-title" class="card">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <h2 id="database-title" class="font-semibold">База данных SQLite</h2>
-        <p id="database-status" class="text-sm text-stone-600" role="status">Проверяем…</p>
+    <main class="admin-main">
+      <div class="topbar">
+        <a class="environment-chip" href="#environment" id="environment-chip">Окружение</a>
+        <span class="admin-avatar" aria-label="Администратор" title="Администратор">A</span>
       </div>
-      <dl id="database-counts" class="mt-2 grid gap-2 sm:grid-cols-3 text-sm" hidden>
-        <div class="rounded-md bg-stone-100 p-2">
-          <dt class="text-stone-600">Ожидают подтверждения</dt>
-          <dd id="pending-confirmations" class="font-semibold"></dd>
-        </div>
-        <div class="rounded-md bg-stone-100 p-2">
-          <dt class="text-stone-600">Покупки</dt>
-          <dd id="shopping-items" class="font-semibold"></dd>
-        </div>
-        <div class="rounded-md bg-stone-100 p-2">
-          <dt class="text-stone-600">Задачи</dt>
-          <dd id="todo-items" class="font-semibold"></dd>
-        </div>
-        <div class="rounded-md bg-stone-100 p-2">
-          <dt class="text-stone-600">Пользователи</dt>
-          <dd id="user-count" class="font-semibold"></dd>
-        </div>
-        <div class="rounded-md bg-stone-100 p-2">
-          <dt class="text-stone-600">Сессии</dt>
-          <dd id="session-count" class="font-semibold"></dd>
-        </div>
-        <div class="rounded-md bg-stone-100 p-2">
-          <dt class="text-stone-600">Сообщения</dt>
-          <dd id="message-count" class="font-semibold"></dd>
-        </div>
-      </dl>
-    </section>
+      <noscript><p class="card panel">Для управления включите JavaScript.</p></noscript>
 
-    <section aria-labelledby="settings-title" class="card">
-      <h2 id="settings-title" class="mb-2 font-semibold">Настройки <code class="ml-1 text-xs font-normal text-stone-600">.env</code></h2>
-      <form id="settings-form" method="post" autocomplete="off">
-        <fieldset id="settings-fields" class="grid gap-2" disabled>
-          <div class="grid gap-2 sm:grid-cols-2">
-            <label>Токен Telegram
-              <input name="BOT_TOKEN" type="password" autocomplete="new-password" maxlength="512" aria-describedby="secret-help">
-            </label>
-            <label>Провайдер
-              <select name="LLM_PROVIDER">
-                <option value="openrouter">OpenRouter</option>
-                <option value="gigachat">GigaChat</option>
+      <section id="overview" data-page aria-labelledby="overview-title">
+        <div class="page-heading">
+          <h1 id="overview-title" tabindex="-1">Обзор</h1>
+          <div class="page-controls">
+            <div id="active-provider" class="status-chip" role="status">Проверяем провайдера…</div>
+            <label class="period-control"><span class="sr-only">Период статистики</span>
+              <select id="overview-period">
+                <option value="7">Последние 7 дней</option>
+                <option value="30">Последние 30 дней</option>
               </select>
             </label>
           </div>
-          <fieldset data-provider="openrouter" class="grid gap-2 sm:grid-cols-3" hidden>
-            <label>Ключ OpenRouter
-              <input name="OPENROUTER_API_KEY" type="password" autocomplete="new-password" maxlength="512" aria-describedby="secret-help">
-            </label>
-            <label>Модель чата
-              <input name="OPENROUTER_MODEL" maxlength="512" placeholder="По умолчанию">
-            </label>
-            <label>Модель распознавания речи
-              <input name="OPENROUTER_TRANSCRIPTION_MODEL" maxlength="512" placeholder="По умолчанию">
-            </label>
-          </fieldset>
-          <fieldset data-provider="gigachat" class="grid gap-2 sm:grid-cols-2" hidden>
-            <label>Ключ команды GigaChat
-              <input name="TEAM_KEY" type="password" autocomplete="new-password" maxlength="512" aria-describedby="secret-help">
-            </label>
-            <label>Модель чата
-              <input name="GIGACHAT_MODEL" maxlength="512" placeholder="По умолчанию">
-            </label>
-          </fieldset>
-        </fieldset>
-        <p id="secret-help" class="mt-2 text-xs text-stone-600">Пустое поле сохраняет текущий токен или ключ.</p>
-        <div class="mt-3 flex flex-wrap items-center gap-2">
-          <button id="save" type="submit" class="button button-primary" disabled>Сохранить и перезапустить бота</button>
-          <p id="save-feedback" class="feedback" role="status"></p>
         </div>
-      </form>
-    </section>
 
-    <details id="logs" class="card min-w-0">
-      <summary class="cursor-pointer font-semibold">Журнал</summary>
-      <pre id="log-entries" tabindex="0" aria-label="Записи журнала" class="mt-2 h-48 max-h-[45vh] overflow-y-auto rounded-md bg-stone-100 p-2 font-mono text-xs/5 wrap-anywhere whitespace-pre-wrap text-stone-700">Загрузка…</pre>
-    </details>
-  </main>
+        <dl class="metrics" aria-label="Сводка использования">
+          <div class="metric metric-primary"><dt>Пользователи Telegram</dt><dd id="metric-users">—</dd><small>За всё время</small></div>
+          <div class="metric"><dt>Входные токены</dt><dd id="metric-input">—</dd><small>За выбранный период</small></div>
+          <div class="metric"><dt>Из кеша</dt><dd id="metric-cached">—</dd><small>В составе входных</small></div>
+          <div class="metric"><dt>Выходные токены</dt><dd id="metric-output">—</dd><small>За выбранный период</small></div>
+        </dl>
+
+        <div class="split-panels">
+          <section class="card panel" aria-labelledby="usage-chart-heading">
+            <div class="panel-heading"><h2 id="usage-chart-heading">Расход токенов</h2><ul class="chart-legend"><li data-series="input">Вход</li><li data-series="cached">Кеш</li><li data-series="output">Выход</li></ul></div>
+            <canvas id="usage-chart" class="usage-chart" aria-hidden="true" hidden></canvas>
+            <p id="usage-chart-status" class="empty-state" role="status">Загрузка…</p>
+            <details id="usage-chart-data" class="chart-data" hidden><summary>Данные по дням</summary><div class="table-scroll"><table class="data-table">
+              <thead><tr><th>Дата</th><th>Вход</th><th>Кеш</th><th>Выход</th></tr></thead><tbody id="usage-chart-rows"></tbody>
+            </table></div></details>
+          </section>
+          <section class="card panel" aria-labelledby="provider-chart-heading">
+            <div class="panel-heading"><h2 id="provider-chart-heading">Запросы по провайдерам</h2></div>
+            <div id="provider-mix" class="provider-mix" hidden>
+              <div class="donut-stack" aria-hidden="true">
+                <canvas id="provider-chart" width="180" height="180"></canvas>
+                <span id="provider-total"></span>
+              </div>
+              <ul id="provider-chart-legend" class="chart-legend provider-legend"></ul>
+            </div>
+            <p id="provider-chart-status" class="empty-state" role="status">Загрузка…</p>
+          </section>
+        </div>
+
+        <section class="card panel" aria-labelledby="recent-title">
+          <div class="panel-heading"><h2 id="recent-title">Последние события</h2><a href="#activity">Весь журнал</a></div>
+          <div class="table-scroll"><table class="data-table">
+            <thead><tr><th>Время (Якутск)</th><th>Источник</th><th>Действие</th><th>Статус</th></tr></thead>
+            <tbody id="overview-events"><tr><td colspan="4">Загрузка…</td></tr></tbody>
+          </table></div>
+        </section>
+      </section>
+
+      <section id="environment" data-page aria-labelledby="environment-title" hidden>
+        <div class="page-heading"><h1 id="environment-title" tabindex="-1">Окружение</h1></div>
+        <dl class="metrics metrics-three" aria-label="Состояние окружения">
+          <div class="metric"><dt>Ветка</dt><dd id="environment-ref">—</dd></div>
+          <div class="metric"><dt>Ядро</dt><dd id="environment-core">Проверяем…</dd></div>
+          <div class="metric"><dt>Telegram</dt><dd id="environment-telegram">Проверяем…</dd></div>
+        </dl>
+        <div class="split-panels">
+          <section class="card panel" aria-labelledby="deploy-title">
+            <div class="panel-heading"><h2 id="deploy-title">Текущий деплой</h2></div>
+            <dl class="property-list">
+              <div><dt>Ревизия</dt><dd><code id="deploy-revision">—</code></dd></div>
+              <div><dt>Время запуска (Якутск)</dt><dd id="deploy-time">—</dd></div>
+            </dl>
+            <div class="form-actions"><a class="button button-primary" id="deploy-actions" hidden>Открыть GitHub Actions</a></div>
+            <p id="deploy-feedback" class="feedback" role="status"></p>
+          </section>
+          <section class="card panel" aria-labelledby="access-title">
+            <div class="panel-heading"><h2 id="access-title">Доступ к админке</h2></div>
+            <dl class="property-list">
+              <div><dt>Логин</dt><dd>admin</dd></div>
+              <div><dt>Пароль</dt><dd><span id="password-configured" class="status-chip">Проверяем…</span></dd></div>
+            </dl>
+          </section>
+        </div>
+        <section class="card panel" aria-labelledby="deploy-history-title">
+          <div class="panel-heading"><h2 id="deploy-history-title">История деплоев</h2></div>
+          <div class="table-scroll"><table class="data-table">
+            <thead><tr><th>Время (Якутск)</th><th>Ревизия</th><th>Ветка</th><th>Результат</th></tr></thead>
+            <tbody id="deployment-rows"><tr><td colspan="4">Загрузка…</td></tr></tbody>
+          </table></div>
+        </section>
+      </section>
+
+      <section id="bot" data-page aria-labelledby="bot-title" hidden>
+        <div class="page-heading"><h1 id="bot-title" tabindex="-1">Бот</h1></div>
+        <section class="bot-banner" aria-labelledby="bot-status">
+          <div>
+            <h2 id="bot-status" role="status">Проверяем Telegram…</h2>
+            <p id="bot-message" hidden></p>
+            <p id="restart-feedback" class="feedback" role="status"></p>
+          </div>
+          <div class="page-controls">
+            <button id="restart" type="button" class="button" hidden disabled>Перезапустить бота</button>
+            <a href="#chats" class="button button-primary">Открыть тестовый чат</a>
+          </div>
+        </section>
+
+        <div class="split-panels">
+          <section class="card panel" aria-labelledby="provider-title">
+            <div class="panel-heading"><h2 id="provider-title">Провайдер модели</h2></div>
+            <form id="settings-form" method="post" autocomplete="off">
+              <fieldset id="settings-fields" disabled>
+                <fieldset class="provider-options">
+                  <legend class="sr-only">Провайдер</legend>
+                  <label><input type="radio" name="LLM_PROVIDER" value="gigachat"><span>GigaChat</span><small>Основной</small></label>
+                  <label><input type="radio" name="LLM_PROVIDER" value="openrouter"><span>OpenRouter</span></label>
+                </fieldset>
+                <fieldset data-provider="gigachat" class="provider-fields" hidden>
+                  <div>
+                    <label class="field-label" for="team-key">TeamKey</label>
+                    <div class="key-field">
+                      <input id="team-key" name="TEAM_KEY" type="password" autocomplete="new-password" maxlength="512" aria-describedby="secret-help" readonly>
+                      <button id="change-team-key" type="button" class="button">Изменить ключ</button>
+                    </div>
+                  </div>
+                  <label class="field-label">Модель чата
+                    <input name="GIGACHAT_MODEL" maxlength="512" placeholder="По умолчанию">
+                  </label>
+                </fieldset>
+                <fieldset data-provider="openrouter" class="provider-fields" hidden>
+                  <label class="field-label">Ключ OpenRouter
+                    <input name="OPENROUTER_API_KEY" type="password" autocomplete="new-password" maxlength="512" aria-describedby="secret-help">
+                  </label>
+                  <label class="field-label">Модель чата
+                    <input name="OPENROUTER_MODEL" maxlength="512" placeholder="По умолчанию">
+                  </label>
+                  <label class="field-label">Модель распознавания речи
+                    <input name="OPENROUTER_TRANSCRIPTION_MODEL" maxlength="512" placeholder="По умолчанию">
+                  </label>
+                </fieldset>
+                <label class="field-label" id="telegram-token-field" hidden>Токен Telegram
+                  <input name="BOT_TOKEN" type="password" autocomplete="new-password" maxlength="512" aria-describedby="secret-help" disabled>
+                </label>
+              </fieldset>
+              <p id="secret-help" class="field-help">Оставьте поле ключа пустым, чтобы сохранить текущее значение.</p>
+              <div class="form-actions">
+                <button id="save" type="submit" class="button button-primary" disabled>Сохранить</button>
+                <p id="save-feedback" class="feedback" role="status"></p>
+              </div>
+            </form>
+          </section>
+          <section class="card panel" aria-labelledby="connection-title">
+            <div class="panel-heading"><h2 id="connection-title">Состояние ассистента</h2></div>
+            <dl class="property-list">
+              <div><dt>Ядро</dt><dd id="bot-core">Проверяем…</dd></div>
+              <div><dt>Провайдер</dt><dd id="bot-provider">—</dd></div>
+              <div><dt>Модель</dt><dd id="bot-model">—</dd></div>
+              <div><dt>Последний вызов</dt><dd id="bot-last-call">—</dd></div>
+            </dl>
+          </section>
+        </div>
+        <section class="card panel" aria-labelledby="bot-calls-title">
+          <div class="panel-heading"><h2 id="bot-calls-title">Последние запросы к моделям</h2></div>
+          <div class="table-scroll"><table class="data-table">
+            <thead><tr><th>Время (Якутск)</th><th>Источник</th><th>Провайдер</th><th>Модель</th><th>Статус</th></tr></thead>
+            <tbody id="bot-calls"><tr><td colspan="5">Загрузка…</td></tr></tbody>
+          </table></div>
+        </section>
+      </section>
+
+      <section id="users" data-page aria-labelledby="users-title" hidden>
+        <div class="page-heading">
+          <div>
+            <a id="users-back" class="breadcrumb" href="#users" hidden>← Все пользователи</a>
+            <h1 id="users-title" tabindex="-1">Пользователи</h1>
+          </div>
+          <form id="user-search" class="user-search">
+            <label class="sr-only" for="telegram-id-search">Telegram ID</label>
+            <input id="telegram-id-search" name="telegram_id" inputmode="numeric" pattern="[1-9][0-9]{0,15}" maxlength="16" required placeholder="Поиск по Telegram ID">
+            <button type="submit" class="button">Найти</button>
+          </form>
+        </div>
+        <section id="users-list" class="card panel" aria-labelledby="users-list-title">
+          <div class="panel-heading">
+            <div><h2 id="users-list-title">Пользователи Telegram</h2><p id="users-caption" role="status"></p></div>
+          </div>
+          <div class="table-scroll"><table class="data-table">
+            <thead><tr><th>Telegram ID</th><th>Последняя активность</th><th>Вход</th><th>Кеш</th><th>Выход</th><th>Модели</th></tr></thead>
+            <tbody id="user-rows"><tr><td colspan="6">Загрузка…</td></tr></tbody>
+          </table></div>
+          <div class="table-pagination" id="user-pagination" hidden>
+            <span id="user-page"></span>
+            <div>
+              <button id="user-prev" type="button" class="button">Назад</button>
+              <button id="user-next" type="button" class="button">Далее</button>
+            </div>
+          </div>
+        </section>
+
+        <p id="user-feedback" class="card panel feedback" role="status" hidden></p>
+        <div id="user-detail" class="content-stack" hidden>
+          <div class="card panel user-meta">
+            <span id="user-registration" class="status-chip"></span>
+            <p>Последняя активность <strong id="user-last-seen"></strong></p>
+          </div>
+          <dl class="metrics metrics-three" aria-label="Сводка по пользователю за всё время">
+            <div class="metric"><dt>Входные токены</dt><dd id="user-input">—</dd><small>За всё время</small></div>
+            <div class="metric"><dt>Из кеша</dt><dd id="user-cached">—</dd><small>В составе входных</small></div>
+            <div class="metric"><dt>Выходные токены</dt><dd id="user-output">—</dd><small>За всё время</small></div>
+          </dl>
+          <div class="split-panels">
+            <section class="card panel" aria-labelledby="user-chart-heading">
+              <div class="panel-heading">
+                <h2 id="user-chart-heading">Расход токенов</h2>
+                <label class="period-control"><span class="sr-only">Период статистики пользователя</span><select id="user-period"><option value="7">7 дней</option><option value="30">30 дней</option></select></label>
+              </div>
+              <ul class="chart-legend chart-legend-user"><li data-series="input">Вход</li><li data-series="cached">Кеш</li><li data-series="output">Выход</li></ul>
+              <canvas id="user-chart" class="usage-chart" aria-hidden="true" hidden></canvas>
+              <p id="user-chart-status" class="empty-state" role="status">Загрузка…</p>
+              <details id="user-chart-data" class="chart-data" hidden><summary>Данные по дням</summary><div class="table-scroll"><table class="data-table">
+                <thead><tr><th>Дата</th><th>Вход</th><th>Кеш</th><th>Выход</th></tr></thead><tbody id="user-chart-rows"></tbody>
+              </table></div></details>
+            </section>
+            <section class="card panel" aria-labelledby="user-models-title">
+              <div class="panel-heading"><h2 id="user-models-title">По моделям</h2></div>
+              <div class="table-scroll"><table class="data-table">
+                <thead><tr><th>Модель</th><th>Вход</th><th>Кеш</th><th>Выход</th></tr></thead>
+                <tbody id="user-models"><tr><td colspan="4">Загрузка…</td></tr></tbody>
+              </table></div>
+            </section>
+          </div>
+          <section class="card panel" aria-labelledby="user-activity-title">
+            <div class="panel-heading"><h2 id="user-activity-title">Активность пользователя</h2></div>
+            <div class="table-scroll"><table class="data-table">
+              <thead><tr><th>Время (Якутск)</th><th>Действие</th><th>Модель</th><th>Статус</th></tr></thead>
+              <tbody id="user-activity"><tr><td colspan="4">Загрузка…</td></tr></tbody>
+            </table></div>
+          </section>
+        </div>
+      </section>
+
+      <section id="chats" data-page aria-labelledby="test-chat-title" hidden>
+        <div class="page-heading">
+          <div><h1 id="test-chat-title" tabindex="-1">Тестовые чаты</h1><p>Проверка ассистента с текущим провайдером</p></div>
+          <button id="test-chat-new" type="button" class="button button-primary" disabled>Новый чат</button>
+        </div>
+        <div class="card panel">
+          <div class="test-chat-layout">
+            <aside aria-label="Список тестовых чатов"><ul id="test-chat-list" class="test-chat-list"></ul></aside>
+            <div class="test-chat-main">
+              <div id="test-chat-messages" class="test-chat-messages" role="log" aria-label="История чата" tabindex="0"></div>
+              <form id="test-chat-form" class="test-chat-form">
+                <label for="test-chat-input">Сообщение</label>
+                <textarea id="test-chat-input" rows="3" maxlength="65536" required disabled></textarea>
+                <div class="test-chat-heading">
+                  <button id="test-chat-send" type="submit" class="button button-primary" disabled>Отправить</button>
+                  <button id="test-chat-delete" type="button" class="button" disabled>Удалить чат</button>
+                </div>
+              </form>
+            </div>
+          </div>
+          <p id="test-chat-feedback" class="feedback" role="status"></p>
+        </div>
+      </section>
+
+      <section id="activity" data-page aria-labelledby="activity-title" hidden>
+        <div class="page-heading">
+          <div><h1 id="activity-title" tabindex="-1">Журнал</h1><p>Активность ассистента и события сервера</p></div>
+        </div>
+        <section class="card panel" aria-labelledby="event-title">
+          <div class="panel-heading">
+            <h2 id="event-title">Последние события</h2>
+            <label class="period-control"><span class="sr-only">Источник события</span><select id="activity-source">
+              <option value="">Все источники</option><option value="telegram">Telegram</option><option value="admin_test">Тестовые чаты</option><option value="system">Ядро</option>
+            </select></label>
+          </div>
+          <div class="table-scroll"><table class="data-table">
+            <thead><tr><th>Время (Якутск)</th><th>Источник</th><th>Действие</th><th>Telegram ID</th><th>Модель</th><th>Статус</th></tr></thead>
+            <tbody id="activity-rows"><tr><td colspan="6">Загрузка…</td></tr></tbody>
+          </table></div>
+        </section>
+        <details id="logs" class="card panel">
+          <summary class="panel-title">Журнал ядра</summary>
+          <pre id="log-entries" tabindex="0" aria-label="Записи журнала">Загрузка…</pre>
+        </details>
+      </section>
+
+      <section id="settings" data-page aria-labelledby="settings-title" hidden>
+        <div class="page-heading"><h1 id="settings-title" tabindex="-1">Настройки</h1></div>
+        <section class="card panel" aria-labelledby="service-title">
+          <div class="panel-heading">
+            <h2 id="service-title">Ядро</h2>
+            <button id="restart-core" type="button" class="button" disabled>Перезапустить ядро</button>
+          </div>
+          <p id="core-feedback" class="feedback" role="status"></p>
+        </section>
+        <details class="card panel">
+          <summary class="panel-title">База данных SQLite <span id="database-status" role="status">Проверяем…</span></summary>
+          <dl id="database-counts" class="database-counts" hidden>
+            <div><dt>Профили в базе</dt><dd id="user-count"></dd></div>
+            <div><dt>Сессии</dt><dd id="session-count"></dd></div>
+            <div><dt>Сообщения</dt><dd id="message-count"></dd></div>
+            <div><dt>Ожидают подтверждения</dt><dd id="pending-confirmations"></dd></div>
+            <div><dt>Покупки</dt><dd id="shopping-items"></dd></div>
+            <div><dt>Задачи</dt><dd id="todo-items"></dd></div>
+          </dl>
+        </details>
+      </section>
+    </main>
+  </div>
 </body>
 </html>
