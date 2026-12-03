@@ -99,8 +99,12 @@ class LLMBackend:
         self,
         messages: list[ChatCompletionMessageParam],
         tools: list[ChatCompletionFunctionToolParam] | None = None,
+        *,
+        force_tool: str | None = None,
     ) -> ChatCompletionMessage | None:
         options = {"tools": tools} if tools else {}
+        if force_tool is not None:
+            options["tool_choice"] = {"type": "function", "function": {"name": force_tool}}
         response = await self.client.chat.completions.create(
             model=self.config.chat_model,
             messages=messages,

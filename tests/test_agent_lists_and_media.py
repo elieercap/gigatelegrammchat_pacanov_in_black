@@ -2,6 +2,7 @@ import asyncio
 import json
 import sqlite3
 from base64 import b64encode
+from contextlib import closing
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -219,6 +220,17 @@ class AgentIntegrationTests(IsolatedAsyncioTestCase):
         items = await self.core.personal_list("shopping", "list", 101, 101)
         self.assertEqual([item["title"] for item in items["items"]], ["Молоко"])
 
+    async def test_explicit_button_request_retries_when_text_reply_omits_buttons(self) -> None:
+        self.backend.chat.side_effect = [
+            ChatCompletionMessage(role="assistant", content="Какой вариант выбираете?"),
+            tool_call("offer_reply_buttons", {"message": "Выбери вариант.", "options": ["Да", "Нет"]}),
+        ]
+        response = await self.core.answer_for_user("Дай кнопки «Да» и «Нет»", 101, 101, progress=AsyncMock())
+        self.assertEqual(response.reply_options.options, ["Да", "Нет"])
+        fallback = self.backend.chat.await_args
+        self.assertEqual(fallback.kwargs["force_tool"], "offer_reply_buttons")
+        self.assertEqual([tool["function"]["name"] for tool in fallback.args[1]], ["offer_reply_buttons"])
+
     async def test_long_context_is_compacted_and_combined_with_recent_turns(self) -> None:
         now = time()
         self.repository.append_exchange(101, 101, "Проект называется «Кедр».", "Принял.", now)
@@ -271,7 +283,7 @@ class AgentIntegrationTests(IsolatedAsyncioTestCase):
         self.repository.append_exchange(101, 101, "Старый проект", "Принял.", now)
         (item_id,) = self.repository.add_list_items("todo", 101, ["Сдано"])
         self.repository.set_list_item_done("todo", 101, item_id, True)
-        with sqlite3.connect(self.repository.path) as connection:
+        with closing(sqlite3.connect(self.repository.path)) as connection, connection:
             connection.executescript("""
                 DROP TABLE session_context;
                 DROP INDEX todo_list_completed_at;

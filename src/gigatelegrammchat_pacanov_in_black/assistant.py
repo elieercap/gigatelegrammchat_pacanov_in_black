@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from sqlite3 import Error as SQLiteError
@@ -73,6 +74,7 @@ LISTS_PROMPT = (
 REPLY_BUTTON_PROMPT = (
     "Если пользователю нужно выбрать один из нескольких коротких вариантов, подтвердить смысл "
     "уточнения или дать обратную связь, можешь предложить кнопки инструментом offer_reply_buttons. "
+    "Когда пользователь прямо просит кнопки, вызови offer_reply_buttons. "
     "В message помести текст ответа и вопрос, чтобы варианты были понятны без дополнительных "
     "сообщений. Вариант кнопки должен ясно сообщать, что выбирает пользователь. "
     "При нажатии поле «выбранная кнопка» содержит точный текст выбора пользователя, "
@@ -80,6 +82,11 @@ REPLY_BUTTON_PROMPT = (
     "Когда выбран пример или подробности, продолжай исходную задачу и предложи пример, "
     "который помогает её выполнить. "
     "При изменениях календаря используй предусмотренное отдельное подтверждение."
+)
+BUTTON_REQUEST = re.compile(
+    r"\b(?:дай(?:те)?|покажи(?:те)?|добавь(?:те)?|сделай(?:те)?|предложи(?:те)?|выведи(?:те)?|"
+    r"хочу|нужны|give|show|add|make)\b[^.!?\n]{0,80}\b(?:кноп\w*|buttons?)\b",
+    re.IGNORECASE,
 )
 REPLY_BUTTON_DESCRIPTOR = {
     "name": REPLY_BUTTON_TOOL,
@@ -126,6 +133,8 @@ class AssistantBackend(Protocol):
         self,
         messages: list[ChatCompletionMessageParam],
         tools: list[ChatCompletionFunctionToolParam] | None = None,
+        *,
+        force_tool: str | None = None,
     ) -> ChatCompletionMessage | None: ...
 
     async def transcribe(self, audio: bytes) -> str: ...
@@ -214,6 +223,7 @@ class AssistantService:
             {"role": "user", "content": text},
         ]
         remaining = MAX_TOOL_CALLS
+        requested_buttons = lists is not None and _explicit_button_request(text)
         changes: list[str] = []
         views_after_change: list[str] = []
         reply_buttons: ReplyButtons | None = None
@@ -232,6 +242,13 @@ class AssistantService:
                     return list_report(), None
                 raise
             if not remaining or response is None or not response.tool_calls:
+                if reply_buttons is None and remaining and requested_buttons:
+                    choice_tool = next(tool for tool in tools if tool["function"]["name"] == REPLY_BUTTON_TOOL)
+                    reply_buttons = await self._request_buttons(
+                        messages, choice_tool, validators[REPLY_BUTTON_TOOL], deadline
+                    )
+                    if reply_buttons is not None and progress is not None:
+                        progress(Stage.REPLY_OPTIONS)
                 if reply_buttons is not None:
                     return "\n\n".join(filter(None, (list_report(), reply_buttons.message))), reply_buttons
                 answer = response.content.strip() if response and response.content else ""
@@ -264,10 +281,8 @@ class AssistantService:
                                     return list_report(), None
                                 raise
                         elif owners[name] == "reply_buttons":
-                            caption = arguments["message"].strip()
-                            options = [" ".join(label.split()) for label in arguments["options"]]
-                            if caption and all(options) and len({label.casefold() for label in options}) == len(options):
-                                reply_buttons = ReplyButtons(caption, options)
+                            if (offered := _reply_buttons(arguments)) is not None:
+                                reply_buttons = offered
                                 if progress is not None:
                                     progress(Stage.REPLY_OPTIONS)
                                 result = "Кнопки подготовлены. Пользователь ещё не выбрал вариант."
@@ -287,6 +302,24 @@ class AssistantService:
                             elif changes:
                                 views_after_change.append(report)
                 messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+
+    async def _request_buttons(
+        self, messages: list[ChatCompletionMessageParam], tool: ChatCompletionFunctionToolParam,
+        validator: Draft202012Validator, deadline: float,
+    ) -> ReplyButtons | None:
+        try:
+            async with asyncio.timeout_at(deadline):
+                response = await self._backend.chat(messages, [tool], force_tool=REPLY_BUTTON_TOOL)
+        except (APIError, TimeoutError):
+            return None
+        if response is None or not response.tool_calls:
+            return None
+        for call in response.tool_calls:
+            if call.type == "function" and call.function.name == REPLY_BUTTON_TOOL:
+                arguments = _parse_arguments(call.function.arguments, validator)
+                if arguments is not None:
+                    return _reply_buttons(arguments)
+        return None
 
     async def summarize_memory(self, previous: str, older: list[ChatCompletionMessageParam]) -> str:
         data = _display_json({"прежняя сводка": previous, "ранние реплики": older})
@@ -342,6 +375,29 @@ def _system_prompt() -> str:
         "Используй доступные инструменты, когда они помогают выполнить просьбу. Отвечай по-русски. "
         f"Сейчас {WEEKDAYS[now.weekday()]}, {now:%d.%m.%Y %H:%M} (часовой пояс Якутска)."
     )
+
+
+def _explicit_button_request(text: str) -> bool:
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            pass
+        else:
+            if isinstance(data, dict):
+                if "OCR-текст фотографии" in data:
+                    text = str(data.get("подпись пользователя", ""))
+                elif "выбранная кнопка" in data:
+                    text = str(data["выбранная кнопка"])
+    return BUTTON_REQUEST.search(text) is not None
+
+
+def _reply_buttons(arguments: dict) -> ReplyButtons | None:
+    message = arguments["message"].strip()
+    options = [" ".join(label.split()) for label in arguments["options"]]
+    if not message or not all(options) or len({label.casefold() for label in options}) != len(options):
+        return None
+    return ReplyButtons(message, options)
 
 
 def _parse_arguments(raw: str, validator: Draft202012Validator) -> dict | None:
