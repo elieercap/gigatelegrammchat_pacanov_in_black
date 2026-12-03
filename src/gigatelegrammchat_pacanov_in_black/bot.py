@@ -23,6 +23,7 @@ import httpx
 
 from .agent_protocol import MAX_IMAGE_SIZE, MAX_ITEM_TITLE, ListKind, ListOperation, Stage
 from .core_client import AgentReply, CalendarDecision, CoreActionError, CoreClient, ListView, ShowProgress
+from .mail_tools import DEFAULT_LIMIT, MAX_LIMIT
 
 dp = Dispatcher()
 logger = logging.getLogger("harness.telegram")
@@ -45,7 +46,6 @@ _QUICK_REQUESTS = {
         "и невыполненные дела."
     ),
     "week": "Какие у меня события на ближайшую неделю в рабочем и семейном календарях?",
-    "mail": "Какие у меня непрочитанные письма? Кратко: от кого и о чём, отдельно отметь важное.",
     "alarms": "Покажи мои активные будильники.",
     "reminders": "Включи напоминания за 30 минут до событий моих календарей.",
 }
@@ -88,6 +88,33 @@ class TodoAction(CallbackData, prefix="todo"):
 
 class ShoppingAction(TodoAction, prefix="shopping"):
     pass
+
+
+class MenuAction(CallbackData, prefix="menu"):
+    action: Literal["home", "today", "week", "mail", "mail_more", "mail_important", "todo", "shopping", "alarms"]
+
+
+def menu_button(label: str, action: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=label, callback_data=MenuAction(action=action).pack())
+
+
+def home_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [menu_button("📅 Сегодня", "today"), menu_button("Неделя", "week")],
+        [menu_button("✉️ Почта", "mail"), menu_button("⏰ Будильники", "alarms")],
+        [menu_button("✅ Дела", "todo"), menu_button("🛒 Покупки", "shopping")],
+    ])
+
+
+def mail_keyboard(limit: int) -> InlineKeyboardMarkup:
+    refresh = "mail" if limit == DEFAULT_LIMIT else "mail_more"
+    controls = [menu_button("Обновить", refresh)]
+    if limit == DEFAULT_LIMIT:
+        controls.append(menu_button(f"Последние {MAX_LIMIT}", "mail_more"))
+    return InlineKeyboardMarkup(inline_keyboard=[
+        controls,
+        [menu_button("Что важного?", "mail_important"), menu_button("В меню", "home")],
+    ])
 
 
 def confirmation_keyboard(confirmation_id: str) -> InlineKeyboardMarkup:
@@ -164,11 +191,15 @@ async def send_answer(
         )
 
 
-async def reply(m: Message, text: str, assistant: CoreClient, progress: ShowProgress) -> None:
+async def reply(
+    m: Message, text: str, assistant: CoreClient, progress: ShowProgress, *, user_id: int | None = None,
+) -> None:
     try:
-        if m.chat.type == ChatType.PRIVATE and m.from_user is not None:
+        if user_id is None and m.from_user is not None:
+            user_id = m.from_user.id
+        if m.chat.type == ChatType.PRIVATE and user_id is not None:
             response = await assistant.answer_for_user(
-                text, m.from_user.id, m.chat.id, progress=progress
+                text, user_id, m.chat.id, progress=progress
             )
             await send_answer(m, response.text, keyboard=response_keyboard(response))
         else:
@@ -346,13 +377,15 @@ def list_text(kind: ListKind, data: ListView) -> str:
 
 async def show_list(
     m: Message, assistant: CoreClient, kind: ListKind, *,
-    operation: ListOperation = "list", title: str | None = None
+    operation: ListOperation = "list", title: str | None = None, user_id: int | None = None,
 ) -> None:
-    if m.chat.type != ChatType.PRIVATE or m.from_user is None:
+    if user_id is None and m.from_user is not None:
+        user_id = m.from_user.id
+    if m.chat.type != ChatType.PRIVATE or user_id is None:
         await m.answer(f"{_LIST_LABELS[kind]} доступен в личном чате с ботом.")
         return
     try:
-        data = await assistant.personal_list(kind, operation, m.from_user.id, m.chat.id, title=title)
+        data = await assistant.personal_list(kind, operation, user_id, m.chat.id, title=title)
     except Exception:
         logger.exception("Не удалось выполнить операцию с личным списком")
         await m.answer("Не удалось обновить список. Попробуй ещё раз.")
@@ -389,6 +422,50 @@ async def cmd_quick_request(m: Message, command: CommandObject, assistant: CoreC
         await reply(m, _QUICK_REQUESTS[command.command], assistant, progress)
 
 
+async def show_mail(
+    m: Message, assistant: CoreClient, user_id: int, limit: int = DEFAULT_LIMIT, *, important: bool = False,
+) -> None:
+    async with temporary_progress(m, "Ищу важные письма" if important else "Проверяю почту"):
+        try:
+            text = await assistant.unread_mail(user_id, m.chat.id, limit, important=important)
+        except CoreActionError as exc:
+            text = str(exc)
+        except Exception:
+            logger.exception("Не удалось получить сообщения почты")
+            text = "Не удалось проверить почту. Попробуй ещё раз."
+    await send_answer(m, text, keyboard=mail_keyboard(limit))
+
+
+@dp.message(Command("mail"))
+async def cmd_mail(m: Message, assistant: CoreClient) -> None:
+    if m.chat.type != ChatType.PRIVATE or m.from_user is None:
+        await m.answer("Почта доступна в личном чате с ботом.")
+        return
+    await show_mail(m, assistant, m.from_user.id)
+
+
+@dp.callback_query(MenuAction.filter())
+async def on_menu_action(query: CallbackQuery, callback_data: MenuAction, assistant: CoreClient) -> None:
+    m = query.message
+    user_id = query.from_user.id
+    if not isinstance(m, Message) or m.chat.type != ChatType.PRIVATE or m.chat.id != user_id:
+        await query.answer("Открой меню в личном чате с ботом.", show_alert=True)
+        return
+    await query.answer()
+    action = callback_data.action
+    if action == "home":
+        await m.answer("Что открыть?", reply_markup=home_keyboard())
+    elif action in ("todo", "shopping"):
+        await show_list(m, assistant, action, user_id=user_id)
+    elif action in ("mail", "mail_more"):
+        await show_mail(m, assistant, user_id, MAX_LIMIT if action == "mail_more" else DEFAULT_LIMIT)
+    elif action == "mail_important":
+        await show_mail(m, assistant, user_id, MAX_LIMIT, important=True)
+    else:
+        async with temporary_progress(m, "Обрабатываю запрос") as progress:
+            await reply(m, _QUICK_REQUESTS[action], assistant, progress, user_id=user_id)
+
+
 @dp.callback_query(TodoAction.filter())
 @dp.callback_query(ShoppingAction.filter())
 async def on_list_action(query: CallbackQuery, callback_data: TodoAction, assistant: CoreClient) -> None:
@@ -413,7 +490,19 @@ async def on_list_action(query: CallbackQuery, callback_data: TodoAction, assist
 
 @dp.message(CommandStart())
 async def cmd_start(m: Message) -> None:
-    await m.answer("Привет! Я твой ассистент. Напиши сообщение, отправь голосовое или фото с текстом. Список команд покажет /help.")
+    keyboard = home_keyboard() if m.chat.type == ChatType.PRIVATE else None
+    await m.answer(
+        "Привет! Напиши сообщение, отправь голосовое или фото с текстом. Список команд покажет /help.",
+        reply_markup=keyboard,
+    )
+
+
+@dp.message(Command("menu"))
+async def cmd_menu(m: Message) -> None:
+    if m.chat.type != ChatType.PRIVATE:
+        await m.answer("Меню доступно в личном чате с ботом.")
+        return
+    await m.answer("Что открыть?", reply_markup=home_keyboard())
 
 
 @dp.message(Command("help"))
@@ -424,6 +513,7 @@ async def cmd_help(m: Message) -> None:
         "/version — версия бота.\n/myid — показать твой Telegram ID."
     )
     if m.chat.type == ChatType.PRIVATE:
+        text += "\n/menu — открыть кнопки быстрых действий."
         text += "\n/today — события и дела на сегодня.\n/week — события на неделю."
         text += "\n/mail — непрочитанные письма."
         text += "\n/alarms — мои будильники. Поставить: «Поставь будильник на 7:00» или «через 5 минут»."
@@ -612,6 +702,7 @@ async def run_bot() -> None:
             try:
                 await bot.set_my_commands(
                     [BotCommand(command="start", description="Начать"),
+                     BotCommand(command="menu", description="Открыть меню"),
                      BotCommand(command="help", description="Помощь"),
                      BotCommand(command="today", description="План на сегодня"),
                      BotCommand(command="week", description="События на неделю"),

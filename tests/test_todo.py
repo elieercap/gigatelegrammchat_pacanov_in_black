@@ -1,6 +1,7 @@
 """Integration coverage for the private todo-list API."""
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -113,13 +114,13 @@ class TodoEndpointTests(IsolatedAsyncioTestCase):
         created = await self.post_todo("add", self.owner_id, title=secret)
         self.assertEqual(created.status_code, 200, created.text)
         self.assertNotIn(secret.encode(), self.database_path.read_bytes())
-        with sqlite3.connect(self.database_path) as connection:
+        with closing(sqlite3.connect(self.database_path)) as connection:
             count = connection.execute("SELECT COUNT(*) FROM todo_list").fetchone()[0]
         self.assertEqual(count, 1)
 
         deleted = await self.post_action("delete_data", user_id=self.owner_id, chat_id=self.owner_id)
         self.assertEqual(deleted.status_code, 200, deleted.text)
-        with sqlite3.connect(self.database_path) as connection:
+        with closing(sqlite3.connect(self.database_path)) as connection:
             count = connection.execute("SELECT COUNT(*) FROM todo_list").fetchone()[0]
         self.assertEqual(count, 0)
         self.assertEqual((await self.post_todo("list", self.owner_id)).json()["items"], [])
