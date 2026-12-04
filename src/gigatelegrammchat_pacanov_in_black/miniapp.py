@@ -4,7 +4,8 @@
 ``Telegram.WebApp.initData`` в заголовке ``X-Telegram-Init-Data``; ядро проверяет её
 подпись токеном бота (HMAC-SHA256 по алгоритму Telegram) и срок действия, поэтому
 пользователь не может выдать себя за другого. Данные те же, что видит агент:
-события календарей (только с доступом к ним), дела, покупки и будильники.
+события календарей и непрочитанная почта (только с доступом к ним), дела, покупки
+и будильники.
 """
 
 import asyncio
@@ -32,6 +33,9 @@ STATIC_FILES = {"app.js": "text/javascript", "app.css": "text/css"}
 INIT_DATA_MAX_AGE = 24 * 3600
 LIST_LIMIT = 100
 CALENDAR_TIMEOUT = 10
+MAIL_LIMIT = 5
+MAIL_TIMEOUT = 15
+SNIPPET_LIMIT = 140
 PATH_PREFIXES = ("/app/", "/api/webapp/")
 CSP = (
     "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; "
@@ -154,6 +158,37 @@ def create_miniapp_router(
             alarm_list(user_id),
         )
         return {"calendar": calendar, "todo": todo, "shopping": shopping, "alarms": user_alarms}
+
+    @router.post("/api/webapp/mail")
+    async def mail(user_id: User, current: Service) -> dict:
+        """Непрочитанные письма отдельным запросом: IMAP медленнее остального дня."""
+        if not current.has_mail_access(user_id):
+            return {"status": "no_access"}
+        overview = getattr(current.assistant, "unread_overview", None)
+        if overview is None:
+            return {"status": "not_configured"}
+        try:
+            data = await asyncio.wait_for(overview(MAIL_LIMIT), MAIL_TIMEOUT)
+        except Exception as exc:  # почта недоступна: остальное приложение работает
+            logger.warning("Мини-приложение: почта недоступна (%s).", type(exc).__name__)
+            return {"status": "unavailable"}
+        if data is None:
+            return {"status": "not_configured"}
+        emails = [
+            {
+                "from": str(item.get("from") or ""),
+                "subject": str(item.get("subject") or ""),
+                "date": str(item.get("date") or ""),
+                "snippet": str(item.get("snippet") or "")[:SNIPPET_LIMIT],
+            }
+            for item in data.get("emails", [])[:MAIL_LIMIT]
+        ]
+        return {
+            "status": "ok",
+            "unread_total": int(data.get("unread_total") or 0),
+            "estimate": bool(data.get("unread_total_is_estimate")),
+            "emails": emails,
+        }
 
     @router.post("/api/webapp/lists/{kind}")
     async def add_item(kind: ListKindParam, request: ItemCreate, user_id: User, current: Service) -> dict:

@@ -67,8 +67,15 @@ class MiniAppApiTests(IsolatedAsyncioTestCase):
         self.runtime.repository.initialize()
         self.runtime.alarm_store.initialize()
         self.runtime.telegram_token = TOKEN
+        self.mail = AsyncMock(return_value={
+            "unread_total": 3, "shown": 2,
+            "emails": [
+                {"from": "Иван Петров", "subject": "Отчёт за неделю", "date": "чт 03.12 18:40", "snippet": "x" * 300},
+                {"from": "Школа", "subject": "Собрание", "date": "чт 03.12 09:15", "snippet": ""},
+            ],
+        })
         self.runtime.conversation = ConversationService(
-            SimpleNamespace(calendar=FakeCalendar()), self.runtime.repository, OWNER,
+            SimpleNamespace(calendar=FakeCalendar(), unread_overview=self.mail), self.runtime.repository, OWNER,
             alarms=self.runtime.alarm_store,
         )
         app = create_app(self.runtime, "test-password", AsyncMock())
@@ -131,6 +138,22 @@ class MiniAppApiTests(IsolatedAsyncioTestCase):
         self.assertEqual((await self.post(f"/api/webapp/alarms/{alarm_id}/cancel", user_id=GUEST)).status_code, 404)
         response = await self.post(f"/api/webapp/alarms/{alarm_id}/cancel")
         self.assertEqual(response.json(), {"alarms": []})
+
+    async def test_mail_only_with_access_and_errors_do_not_break(self) -> None:
+        data = (await self.post("/api/webapp/mail")).json()
+        self.assertEqual((data["status"], data["unread_total"], data["estimate"]), ("ok", 3, False))
+        self.assertEqual([item["subject"] for item in data["emails"]], ["Отчёт за неделю", "Собрание"])
+        self.assertEqual(len(data["emails"][0]["snippet"]), 140, "в приложение — только начало письма")
+        self.mail.assert_awaited_with(5)
+        self.assertEqual((await self.post("/api/webapp/mail", user_id=GUEST)).json(), {"status": "no_access"})
+        self.assertEqual((await self.client.post("/api/webapp/mail", json={})).status_code, 401)
+        self.mail.side_effect = RuntimeError("IMAP down")
+        self.assertEqual((await self.post("/api/webapp/mail")).json(), {"status": "unavailable"})
+        self.mail.side_effect = None
+        self.mail.return_value = None
+        self.assertEqual((await self.post("/api/webapp/mail")).json(), {"status": "not_configured"})
+        page = await self.client.get("/app")
+        self.assertIn('id="mail"', page.text)
 
     async def test_unconfigured_core_answers_503(self) -> None:
         self.runtime.conversation = None

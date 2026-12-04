@@ -10,6 +10,12 @@
     not_configured: "Календари пока не подключены.",
     unavailable: "Календари сейчас недоступны. Попробуйте обновить.",
   };
+  const MAIL_NOTES = {
+    no_access: "Почта доступна только владельцу аккаунта.",
+    not_configured: "Почта пока не подключена.",
+    unavailable: "Почта сейчас недоступна. Попробуйте обновить.",
+  };
+  let mailBusy = false;
 
   function haptic(kind) {
     try {
@@ -84,6 +90,48 @@
         el("span", `tag ${family ? "family" : "work"}`, event.calendar.replace(/[[\]]/g, "")),
       );
       list.append(li);
+    }
+  }
+
+  // «чт 03.12 18:40» → «03.12 18:40»
+  function mailTime(date) {
+    const match = (date || "").match(/^\S+ (\d\d\.\d\d \d\d:\d\d)$/);
+    return match ? match[1] : (date || "");
+  }
+
+  function renderMail(mail) {
+    const list = $("mail");
+    list.replaceChildren();
+    $("mail-count").textContent = "";
+    if (!mail || mail.status !== "ok") {
+      list.append(emptyRow(MAIL_NOTES[(mail || {}).status] || MAIL_NOTES.unavailable));
+      return;
+    }
+    if (!mail.unread_total) {
+      list.append(emptyRow("Непрочитанных писем нет."));
+      return;
+    }
+    $("mail-count").textContent = `· непрочитанных ${mail.estimate ? "около " : ""}${mail.unread_total}`;
+    for (const item of mail.emails) {
+      const li = el("li", "mail");
+      const body = el("div", "mail-body");
+      body.append(el("span", "title", item.subject));
+      const details = item.snippet ? `${item.from} — ${item.snippet}` : item.from;
+      if (details) body.append(el("span", "sub", details));
+      li.append(el("span", "time", mailTime(item.date)), body);
+      list.append(li);
+    }
+  }
+
+  async function loadMail() {
+    if (mailBusy) return;
+    mailBusy = true;
+    try {
+      renderMail(await api("/api/webapp/mail"));
+    } catch (_) {
+      renderMail(null);
+    } finally {
+      mailBusy = false;
     }
   }
 
@@ -244,8 +292,9 @@
     for (const tab of document.querySelectorAll(".segments button")) {
       tab.addEventListener("click", () => setPeriod(tab.dataset.period));
     }
-    $("refresh").addEventListener("click", load);
+    $("refresh").addEventListener("click", () => { load(); loadMail(); });
     bindForms();
     load();
+    loadMail();
   });
 })();
