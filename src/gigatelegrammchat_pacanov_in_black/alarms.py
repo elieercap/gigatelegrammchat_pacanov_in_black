@@ -161,6 +161,16 @@ class AlarmStore:
         with self.repository._connection() as connection:
             connection.execute("UPDATE alarms SET sent_at = NULL WHERE id = ?", (alarm_id,))
 
+    def clear(self, user_id: int) -> int:
+        """Удаляет все будильники пользователя; возвращает число ещё не сработавших."""
+        owner = self.repository._user_scope(user_id)
+        with self.repository._connection() as connection:
+            pending = connection.execute(
+                "DELETE FROM alarms WHERE user_id = ? AND sent_at IS NULL", (owner,)
+            ).rowcount
+            connection.execute("DELETE FROM alarms WHERE user_id = ?", (owner,))
+        return pending
+
     def snooze(self, user_id: int, alarm_id: int, fire_at: float) -> Alarm | None:
         """Переставляет сработавший будильник пользователя на новое время (одно нажатие — один раз)."""
         owner = self.repository._user_scope(user_id)

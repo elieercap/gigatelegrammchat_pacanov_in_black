@@ -397,12 +397,27 @@ class ConversationService:
             await asyncio.to_thread(self.repository.reset_context, user_id, chat_id)
         return "Начали новый разговор. Что нужно сделать?"
 
+    async def clear_data(self, user_id: int, chat_id: int) -> str:
+        """Очищает дела, покупки и будильники; история, настройки и подписки остаются."""
+        if user_id != chat_id:
+            return "Очистить списки можно в личном чате с ботом."
+        async with self.lock_for(user_id):
+            lists = await asyncio.to_thread(self.repository.clear_lists, user_id)
+            alarms = await asyncio.to_thread(self.alarms.clear, user_id) if self.alarms is not None else 0
+        return (
+            f"🧹 Очищено: дел — {lists['todo']}, покупок — {lists['shopping']}, будильников — {alarms}. "
+            "История, настройки и подписки сохранены."
+        )
+
     async def delete_data(self, user_id: int, chat_id: int) -> str:
         if user_id != chat_id:
             return "Удалить данные можно в личном чате с ботом."
         async with self.lock_for(user_id):
             await asyncio.to_thread(self.repository.delete_user, user_id)
-        return "Твои настройки, сессии, история, списки и ожидающие подтверждения удалены."
+        return (
+            "Твои настройки, сессии, история, списки, будильники, подписки на напоминания и сводку "
+            "и ожидающие подтверждения удалены."
+        )
 
 
 def _history_messages(entries: list[dict], chars_per_message: int) -> list[ChatCompletionMessageParam]:

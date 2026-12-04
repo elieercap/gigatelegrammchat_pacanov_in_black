@@ -154,6 +154,10 @@ class CoreClient:
         )
         return result
 
+    async def clear_data(self, user_id: int, chat_id: int) -> str:
+        result, _ = await self._request({"action": "clear_data", "user_id": user_id, "chat_id": chat_id})
+        return result
+
     async def delete_data(self, user_id: int, chat_id: int) -> str:
         result, _ = await self._request(
             {"action": "delete_data", "user_id": user_id, "chat_id": chat_id}

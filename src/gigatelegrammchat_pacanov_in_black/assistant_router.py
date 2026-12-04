@@ -88,6 +88,10 @@ class DeleteDataRequest(UserRequest):
     action: Literal["delete_data"]
 
 
+class ClearDataRequest(UserRequest):
+    action: Literal["clear_data"]
+
+
 class GetSettingsRequest(UserRequest):
     action: Literal["settings"]
 
@@ -142,6 +146,7 @@ Action = (
     AnswerRequest | PhotoRequest | TranscribeRequest | ConfirmationRequest | DeleteDataRequest
     | GetSettingsRequest | SetSettingsRequest | AdminStatusRequest | ListRequest | ReplyChoiceRequest
     | ResetContextRequest | RegisterRequest | MailRequest | SnoozeRequest | PostponeRequest | DigestRequest
+    | ClearDataRequest
 )
 AgentRequest = AnswerRequest | PhotoRequest | ReplyChoiceRequest
 AssistantRequest = TypeAdapter(Annotated[Action, Field(discriminator="action")])
@@ -223,6 +228,8 @@ async def _perform_action(
                 result = await service.reset_context(payload.user_id, payload.chat_id)
             elif isinstance(payload, DeleteDataRequest):
                 result = await service.delete_data(payload.user_id, payload.chat_id)
+            elif isinstance(payload, ClearDataRequest):
+                result = await service.clear_data(payload.user_id, payload.chat_id)
             elif isinstance(payload, (GetSettingsRequest, SetSettingsRequest)):
                 show_transcript = payload.show_transcript if isinstance(payload, SetSettingsRequest) else None
                 return await service.user_settings(payload.user_id, payload.chat_id, show_transcript)

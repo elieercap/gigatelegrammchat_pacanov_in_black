@@ -665,7 +665,8 @@ async def cmd_help(m: Message) -> None:
         text += "\n/shopping — покупки.\n/shopping add <название> — добавить покупку."
         text += "\nК фото можно добавить подпись, например «Добавь это в список покупок»."
         text += "\n/new — очистить контекст и начать новый разговор."
-        text += "\n/settings — личные настройки.\n/delete_data — удалить сохранённые ботом данные."
+        text += "\n/settings — личные настройки.\n/clear — очистить дела, покупки и будильники."
+        text += "\n/delete_data — удалить все сохранённые ботом данные."
     await m.answer(text)
 
 
@@ -722,6 +723,26 @@ async def cmd_admin(m: Message, assistant: CoreClient) -> None:
     await show_admin_status(m, m.from_user.id, assistant)
 
 
+@dp.message(Command("clear"))
+async def cmd_clear(m: Message, command: CommandObject, assistant: CoreClient) -> None:
+    if m.chat.type != ChatType.PRIVATE or m.from_user is None:
+        await m.answer("Очистить списки можно в личном чате с ботом.")
+        return
+    if (command.args or "").strip() != "confirm":
+        await m.answer(
+            "Эта команда удалит все дела, покупки и будильники. История диалогов, настройки, "
+            "напоминания о событиях и утренняя сводка останутся. Для очистки отправь /clear confirm."
+        )
+        return
+    try:
+        result = await assistant.clear_data(m.from_user.id, m.chat.id)
+    except Exception:
+        logger.exception("Не удалось очистить списки пользователя")
+        await m.answer("Не удалось очистить списки. Попробуй ещё раз.")
+        return
+    await m.answer(result)
+
+
 @dp.message(Command("delete_data"))
 async def cmd_delete_data(m: Message, command: CommandObject, assistant: CoreClient) -> None:
     if m.chat.type != ChatType.PRIVATE or m.from_user is None:
@@ -729,8 +750,8 @@ async def cmd_delete_data(m: Message, command: CommandObject, assistant: CoreCli
         return
     if (command.args or "").strip() != "confirm":
         await m.answer(
-            "Эта команда удалит всю сохранённую ботом историю чатов и сессий, "
-            "твои списки и ожидающие подтверждения изменения. "
+            "Эта команда удалит всю сохранённую ботом историю чатов и сессий, твои списки, "
+            "будильники, подписки на напоминания и сводку и ожидающие подтверждения изменения. "
             "Твои настройки бота будут удалены вместе с остальными данными. "
             "Для удаления отправь /delete_data confirm."
         )
@@ -875,6 +896,7 @@ async def run_bot() -> None:
                      BotCommand(command="new", description="Начать новый разговор"),
                      BotCommand(command="settings", description="Настройки"),
                      BotCommand(command="myid", description="Мой Telegram ID"),
+                     BotCommand(command="clear", description="Очистить дела, покупки и будильники"),
                      BotCommand(command="delete_data", description="Удалить мои данные")],
                     scope=BotCommandScopeAllPrivateChats(),
                 )

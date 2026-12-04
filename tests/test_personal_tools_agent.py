@@ -288,6 +288,22 @@ class PersonalToolsAgentTests(IsolatedAsyncioTestCase):
         )
         self.assertFalse((await conversation.digest(OWNER, OWNER))["digest_enabled"])
 
+    async def test_clear_data_keeps_history_and_other_users(self) -> None:
+        conversation = self.conversation(alarms=True)
+        await conversation.lists.change("todo", OWNER, "add", title="Слайды")
+        await conversation.lists.change("shopping", OWNER, "add", title="Молоко")
+        await conversation.lists.change("shopping", GUEST, "add", title="Хлеб")
+        self.runtime.alarm_store.add_alarm(OWNER, OWNER, time() + 600, "Чайник")
+        self.runtime.repository.append_exchange(OWNER, OWNER, "Привет", "Здравствуй", time())
+        self.assertEqual(
+            await conversation.clear_data(OWNER, OWNER),
+            "🧹 Очищено: дел — 1, покупок — 1, будильников — 1. История, настройки и подписки сохранены.",
+        )
+        self.assertEqual((await conversation.lists.list("shopping", OWNER)).items, [])
+        self.assertEqual([item.title for item in (await conversation.lists.list("shopping", GUEST)).items], ["Хлеб"])
+        self.assertEqual(len(self.runtime.repository.history(OWNER, OWNER, 10)), 2, "история не тронута")
+        self.assertEqual(await conversation.clear_data(OWNER, -100), "Очистить списки можно в личном чате с ботом.")
+
     async def test_alarm_via_agent_and_reminder_tool_access(self) -> None:
         seen = {}
 

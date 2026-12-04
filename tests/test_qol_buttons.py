@@ -37,6 +37,7 @@ class ButtonFormatTests(TestCase):
         self.assertEqual(AssistantRequest.validate_python({"action": "snooze_alarm", "alarm_id": 3, **user}).alarm_id, 3)
         self.assertEqual(AssistantRequest.validate_python({"action": "postpone_event", "token": TOKEN, **user}).token, TOKEN)
         self.assertIsNone(AssistantRequest.validate_python({"action": "digest", **user}).enabled)
+        self.assertEqual(AssistantRequest.validate_python({"action": "clear_data", **user}).action, "clear_data")
         for bad in ({"action": "postpone_event", "token": "short", **user},
                     {"action": "snooze_alarm", "alarm_id": 0, **user},
                     {"action": "digest", "enabled": "yes", **user}):
