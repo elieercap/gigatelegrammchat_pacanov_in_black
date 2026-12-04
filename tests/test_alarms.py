@@ -149,21 +149,31 @@ class AlarmTests(IsolatedAsyncioTestCase):
         await self.scheduler.send_alarms(self.context(), self.clock + 15)
         self.assertEqual(len(self.notifier.sent), 1)
 
-    async def test_event_reminders_30_minutes_before_without_duplicates(self) -> None:
+    async def test_event_reminders_hour_and_30_minutes_before_without_duplicates(self) -> None:
         self.calendar.events = [
             event("soon", 20, "Созвон с командой"),
             event("later", 60, "Обед"),
+            event("far", 90, "Ужин"),
             event("allday", 0, "Отпуск", "family", all_day=True),
         ]
         await self.scheduler.send_event_reminders(self.context(), self.clock)
         await self.scheduler.send_event_reminders(self.context(), self.clock + 60)
         self.assertEqual(self.notifier.sent, [
             (OWNER, "🔔 Через 20 мин: [Работа] «Созвон с командой», чт 03.12 09:20–10:20"),
+            (OWNER, "🔔 Через час: [Работа] «Обед», чт 03.12 10:00–11:00"),
+        ])
+        # За 30 минут до «Обеда» приходит второе напоминание, но только одно.
+        self.clock += 30 * 60
+        await self.scheduler.send_event_reminders(self.context(), self.clock)
+        await self.scheduler.send_event_reminders(self.context(), self.clock + 60)
+        self.assertEqual(self.notifier.sent[2:], [
+            (OWNER, "🔔 Через 30 мин: [Работа] «Обед», чт 03.12 10:00–11:00"),
+            (OWNER, "🔔 Через час: [Работа] «Ужин», чт 03.12 10:30–11:30"),
         ])
         # Перенос события на другое время даёт новое напоминание.
-        self.calendar.events = [event("soon", 25, "Созвон с командой")]
+        self.calendar.events = [event("soon", 55, "Созвон с командой")]
         await self.scheduler.send_event_reminders(self.context(), self.clock + 120)
-        self.assertEqual(len(self.notifier.sent), 2)
+        self.assertEqual(len(self.notifier.sent), 5)
 
     async def test_subscriptions_follow_access_rules(self) -> None:
         self.calendar.events = [event("e1", 10, "Ужин", "family")]

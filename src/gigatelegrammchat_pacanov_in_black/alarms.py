@@ -6,7 +6,7 @@
 - ``UserAlarmTools`` — инструменты агента set_alarm, get_alarms, cancel_alarm и
   set_event_reminders с интерфейсом списков (descriptors / stage / call).
 - ``Scheduler`` — фоновая задача ядра: отправляет сработавшие будильники (с кнопкой
-  «Отложить»), напоминания за 30 минут до событий (с кнопками «Мой день» и
+  «Отложить»), напоминания за час и за 30 минут до событий (с кнопками «Мой день» и
   «Перенести») и утреннюю сводку через Telegram Bot API без повторов.
 """
 
@@ -30,6 +30,9 @@ from .repository import SQLiteRepository
 TZ = ZoneInfo("Asia/Yakutsk")
 WEEKDAYS_SHORT = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
 REMINDER_MINUTES = 30
+# Напоминания о событии: за час и за 30 минут, каждое не больше одного раза.
+REMINDER_LEADS = (60, REMINDER_MINUTES)
+REMINDERS_TEXT = "за час и за 30 минут"
 MAX_ALARMS_PER_USER = 20
 MAX_ALARM_TEXT = 200
 TICK_SECONDS = 15
@@ -207,8 +210,10 @@ class AlarmStore:
             settings[int(data["user_id"])] = (int(data["chat_id"]), bool(enabled))
         return settings
 
-    def event_key(self, event_id: str, start: datetime) -> str:
-        message = f"event:{event_id}:{start.isoformat()}".encode()
+    def event_key(self, event_id: str, start: datetime, lead: int = REMINDER_MINUTES) -> str:
+        # Ключ напоминания за 30 минут не изменился, чтобы уже отправленные не пришли повторно.
+        suffix = "" if lead == REMINDER_MINUTES else f":{lead}"
+        message = f"event:{event_id}:{start.isoformat()}{suffix}".encode()
         return hmac.digest(self.repository._scope_key, message, "sha256").hex()
 
     def mark_reminded(self, user_id: int, event_key: str, now: float) -> bool:
@@ -347,7 +352,7 @@ class UserAlarmTools:
             tools.append({
                 "name": "set_event_reminders",
                 "description": (
-                    f"Включить или выключить напоминания за {REMINDER_MINUTES} минут до событий "
+                    f"Включить или выключить напоминания {REMINDERS_TEXT} до событий "
                     "рабочего и семейного календарей."
                 ),
                 "inputSchema": {
@@ -407,7 +412,7 @@ class UserAlarmTools:
                 enabled = bool(arguments["enabled"])
                 await asyncio.to_thread(self._store.set_reminders, self._user_id, self._chat_id, enabled)
                 report = (
-                    f"Напоминания за {REMINDER_MINUTES} минут до событий включены."
+                    f"Напоминания {REMINDERS_TEXT} до событий включены."
                     if enabled else "Напоминания о событиях выключены."
                 )
                 return _json({"ok": True, "enabled": enabled}), report
@@ -538,16 +543,20 @@ class Scheduler:
             return
         moment = datetime.fromtimestamp(now, TZ)
         try:
-            events = await upcoming(moment, moment + timedelta(minutes=REMINDER_MINUTES, seconds=REMINDER_CHECK_SECONDS))
+            events = await upcoming(moment, moment + timedelta(minutes=max(REMINDER_LEADS), seconds=REMINDER_CHECK_SECONDS))
         except Exception as exc:  # календарь временно недоступен
             logger.warning("Напоминания пропущены: календарь недоступен (%s).", type(exc).__name__)
             return
         for event in events:
             minutes_left = (event.start - moment).total_seconds() / 60
-            if event.all_day or not 0 < minutes_left <= REMINDER_MINUTES:
+            # Ближайший срок, в который попадает событие: 30 < x <= 60 — за час, 0 < x <= 30 — за 30 минут.
+            lead = next((lead for lead in sorted(REMINDER_LEADS) if 0 < minutes_left <= lead), None)
+            if event.all_day or lead is None:
                 continue
-            key = self._store.event_key(event.public_id, event.start)
-            text = f"🔔 Через {max(1, round(minutes_left))} мин: {event.label} «{event.title}», {event.when()}"
+            key = self._store.event_key(event.public_id, event.start, lead)
+            rounded = max(1, round(minutes_left))
+            left = "час" if rounded >= 60 else f"{rounded} мин"
+            text = f"🔔 Через {left}: {event.label} «{event.title}», {event.when()}"
             movable = hasattr(context.calendar, "prepare") and not getattr(event, "recurring", False)
             for user_id, chat_id in targets.items():
                 if not await asyncio.to_thread(self._store.mark_reminded, user_id, key, now):
