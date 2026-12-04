@@ -176,6 +176,15 @@ class SQLiteRepository:
         self._cipher = cipher
         self._scope_key = scope_key
 
+    def clear_lists(self, user_id: int) -> dict[ListKind, int]:
+        """Удаляет все дела и покупки пользователя; возвращает, сколько записей удалено."""
+        owner = self._user_scope(user_id)
+        with self._connection() as connection:
+            return {
+                kind: connection.execute(f"DELETE FROM {table} WHERE user_id = ?", (owner,)).rowcount
+                for kind, table in LIST_TABLES.items()
+            }
+
     def add_list_items(self, kind: ListKind, user_id: int, titles: list[str]) -> list[int]:
         table = LIST_TABLES[kind]
         owner = self._user_scope(user_id)

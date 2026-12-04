@@ -272,3 +272,22 @@ class AlarmTests(IsolatedAsyncioTestCase):
         self.assertEqual(len(self.notifier.sent), 3, "после 11:00 вчерашнюю сводку не догоняем")
         self.repository.delete_user(GUEST)
         self.assertEqual(self.store.digest_settings(), {OWNER: (OWNER, False)})
+
+    async def test_clear_removes_only_own_lists_and_alarms(self) -> None:
+        self.repository.add_list_items("todo", OWNER, ["Слайды", "Демо"])
+        self.repository.add_list_items("shopping", OWNER, ["Молоко"])
+        self.repository.add_list_items("todo", GUEST, ["Чужое дело"])
+        await self.call("set_alarm", {"in_minutes": 5})
+        await self.call("set_alarm", {"in_minutes": 1})
+        self.clock = (NOW + timedelta(minutes=1)).timestamp()
+        await self.scheduler.send_alarms(self.context(), self.clock)
+        self.store.set_reminders(OWNER, OWNER, True)
+        guest_alarm = self.store.add_alarm(GUEST, GUEST, self.clock + 600, "Чужой")
+
+        self.assertEqual(self.repository.clear_lists(OWNER), {"todo": 2, "shopping": 1})
+        self.assertEqual(self.store.clear(OWNER), 1, "считаются только несработавшие")
+        self.assertEqual(self.store.list_alarms(OWNER), [])
+        self.assertEqual([alarm.id for alarm in self.store.list_alarms(GUEST)], [guest_alarm])
+        self.assertEqual(self.repository.list_items("todo", GUEST, 10, 0)[1], 1)
+        self.assertEqual(self.repository.list_items("todo", OWNER, 10, 0), ([], 0))
+        self.assertEqual(self.store.reminder_settings(), {OWNER: (OWNER, True)}, "подписки остаются")
